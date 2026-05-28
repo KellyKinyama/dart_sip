@@ -1,16 +1,17 @@
-// Minimal SIP registrar with on-disk binding persistence and
-// optional HTTP Digest authentication. Listens for REGISTER on the
-// given UDP port and persists Contact bindings to a JSON file
-// (default: bindings.json in the current directory) via
-// `JsonFileLocationService`, so registrations survive a restart.
-// When [USERS_FILE] is set, REGISTERs are challenged with Digest
-// (realm = domain) and verified against a `user:password` file
-// (one per line, `#` for comments).
+// Minimal SIP registrar with on-disk binding persistence, optional
+// HTTP Digest authentication, and an optional TLS edge transport.
+// Always listens on UDP; when [TLS_PORT], [TLS_CERT_FILE] and
+// [TLS_KEY_FILE] are set, also binds a TLS edge on TLS_PORT sharing
+// the same Registrar (and therefore the same binding store).
 //
 //   dart run example/registrar_server.dart [bind-port] [domain] [path]
 //
 // Environment:
-//   USERS_FILE  path to a Digest user list (enables authentication)
+//   USERS_FILE     path to a Digest user list (enables auth)
+//   TLS_PORT       TLS listen port (enables TLS edge)
+//   TLS_CERT_FILE  PEM cert chain for the TLS edge
+//   TLS_KEY_FILE   PEM private key for the TLS edge
+//   TLS_KEY_PASS   optional passphrase for TLS_KEY_FILE
 //
 // Point a softphone at the host:port and register an account at
 // `sip:<user>@<domain>` (default domain: sip.local).
@@ -25,15 +26,20 @@ Future<void> main(List<String> args) async {
   final port = args.isEmpty ? 5060 : int.parse(args.first);
   final domain = args.length >= 2 ? args[1] : 'sip.local';
   final storePath = args.length >= 3 ? args[2] : 'bindings.json';
-  final usersFile = Platform.environment['USERS_FILE'];
+  final env = Platform.environment;
+  final usersFile = env['USERS_FILE'];
+  final tlsPortStr = env['TLS_PORT'];
+  final tlsCert = env['TLS_CERT_FILE'];
+  final tlsKey = env['TLS_KEY_FILE'];
+  final tlsKeyPass = env['TLS_KEY_PASS'];
 
-  final transport = UdpSipTransport(
+  final udp = UdpSipTransport(
     bindAddress: InternetAddress.anyIPv4,
     bindPort: port,
   );
-  await transport.start();
-  stderr.writeln('registrar on ${transport.localEndpoint} for "$domain"');
-  transport.events.listen((e) => stderr.writeln('[event] $e'));
+  await udp.start();
+  stderr.writeln('registrar (udp) on ${udp.localEndpoint} for "$domain"');
+  udp.events.listen((e) => stderr.writeln('[udp event] $e'));
 
   final storeFile = File(storePath);
   final location = await JsonFileLocationService.open(storeFile);
@@ -63,16 +69,49 @@ Future<void> main(List<String> args) async {
     servedDomains: {domain},
     authenticator: authenticator,
   );
-  final runner = RegistrarRunner(
-    transport: transport,
-    registrar: registrar,
-    onError: (e, _) => stderr.writeln('[error] $e'),
-  );
-  await runner.start();
+
+  final runners = <RegistrarRunner>[
+    RegistrarRunner(
+      transport: udp,
+      registrar: registrar,
+      onError: (e, _) => stderr.writeln('[udp error] $e'),
+    ),
+  ];
+
+  TlsSipTransport? tls;
+  if (tlsPortStr != null && tlsCert != null && tlsKey != null) {
+    final ctx = SecurityContext()
+      ..useCertificateChain(tlsCert)
+      ..usePrivateKey(tlsKey, password: tlsKeyPass);
+    tls = TlsSipTransport(
+      bindAddress: InternetAddress.anyIPv4,
+      bindPort: int.parse(tlsPortStr),
+      serverContext: ctx,
+    );
+    await tls.start();
+    stderr.writeln('registrar (tls) on ${tls.localEndpoint}');
+    tls.events.listen((e) => stderr.writeln('[tls event] $e'));
+    runners.add(RegistrarRunner(
+      transport: tls,
+      registrar: registrar,
+      onError: (e, _) => stderr.writeln('[tls error] $e'),
+    ));
+  } else if (tlsPortStr != null || tlsCert != null || tlsKey != null) {
+    stderr.writeln(
+      '[tls] skipped: set TLS_PORT, TLS_CERT_FILE and TLS_KEY_FILE together',
+    );
+  }
+
+  for (final r in runners) {
+    await r.start();
+  }
 
   await ProcessSignal.sigint.watch().first;
-  await runner.stop();
-  await transport.close();
+  for (final r in runners) {
+    await r.stop();
+  }
+  await udp.close();
+  await tls?.close();
 }
 
 Map<String, String> _loadUsers(File f) {
