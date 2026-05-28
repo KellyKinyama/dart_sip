@@ -53,10 +53,12 @@ void main() {
       client.incoming.listen(responded.complete);
 
       await client.send(
-        utf8.encode(_buildOptions(
-          toPort: server.localEndpoint.port,
-          fromPort: client.localEndpoint.port,
-        )),
+        utf8.encode(
+          _buildOptions(
+            toPort: server.localEndpoint.port,
+            fromPort: client.localEndpoint.port,
+          ),
+        ),
         server.localEndpoint,
       );
 
@@ -64,8 +66,7 @@ void main() {
       expect((got.message as SipRequest).method, 'OPTIONS');
       expect(got.source.protocol, TransportProtocol.tcp);
 
-      final reply =
-          await responded.future.timeout(const Duration(seconds: 2));
+      final reply = await responded.future.timeout(const Duration(seconds: 2));
       expect((reply.message as SipResponse).statusCode, 200);
     });
 
@@ -135,10 +136,7 @@ void main() {
       // owns one valid port; pick a destination port that is almost
       // certainly closed: server.localEndpoint.port + 1 is a guess —
       // use a fresh allocation+close to discover a closed port.)
-      final probe = await ServerSocket.bind(
-        InternetAddress.loopbackIPv4,
-        0,
-      );
+      final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
       final closedPort = probe.port;
       await probe.close();
 
@@ -156,10 +154,12 @@ void main() {
     test('dropConnection tears the pooled outbound entry down', () async {
       server.incoming.listen((_) {});
       await client.send(
-        utf8.encode(_buildOptions(
-          toPort: server.localEndpoint.port,
-          fromPort: client.localEndpoint.port,
-        )),
+        utf8.encode(
+          _buildOptions(
+            toPort: server.localEndpoint.port,
+            fromPort: client.localEndpoint.port,
+          ),
+        ),
         server.localEndpoint,
       );
       // Let the send settle so the pool entry is registered.
@@ -172,16 +172,21 @@ void main() {
 
       expect(client.dropConnection(server.localEndpoint), isTrue);
       expect(client.activeConnections, 0);
-      expect(client.dropConnection(server.localEndpoint), isFalse,
-          reason: 'no pooled entry remains');
+      expect(
+        client.dropConnection(server.localEndpoint),
+        isFalse,
+        reason: 'no pooled entry remains',
+      );
 
       // Next send re-dials.
       await client.send(
-        utf8.encode(_buildOptions(
-          toPort: server.localEndpoint.port,
-          fromPort: client.localEndpoint.port,
-          callId: 'after-drop',
-        )),
+        utf8.encode(
+          _buildOptions(
+            toPort: server.localEndpoint.port,
+            fromPort: client.localEndpoint.port,
+            callId: 'after-drop',
+          ),
+        ),
         server.localEndpoint,
       );
       expect(client.activeConnections, 1);
@@ -193,13 +198,12 @@ String _buildOptions({
   required int toPort,
   required int fromPort,
   String? callId,
-}) =>
-    _buildMessage(
-      method: 'OPTIONS',
-      toPort: toPort,
-      fromPort: fromPort,
-      callId: callId,
-    );
+}) => _buildMessage(
+  method: 'OPTIONS',
+  toPort: toPort,
+  fromPort: fromPort,
+  callId: callId,
+);
 
 String _buildMessage({
   required String method,
@@ -211,12 +215,16 @@ String _buildMessage({
 }) {
   final h = StringBuffer()
     ..write('$method sip:server@127.0.0.1:$toPort SIP/2.0\r\n')
-    ..write('Via: SIP/2.0/TCP 127.0.0.1:$fromPort;branch=z9hG4bK-'
-        '${DateTime.now().microsecondsSinceEpoch}\r\n')
+    ..write(
+      'Via: SIP/2.0/TCP 127.0.0.1:$fromPort;branch=z9hG4bK-'
+      '${DateTime.now().microsecondsSinceEpoch}\r\n',
+    )
     ..write('Max-Forwards: 70\r\n')
     ..write('To: <sip:server@127.0.0.1:$toPort>\r\n')
     ..write('From: <sip:client@127.0.0.1:$fromPort>;tag=a\r\n')
-    ..write('Call-ID: ${callId ?? 'call-${DateTime.now().microsecondsSinceEpoch}'}\r\n')
+    ..write(
+      'Call-ID: ${callId ?? 'call-${DateTime.now().microsecondsSinceEpoch}'}\r\n',
+    )
     ..write('CSeq: 1 $method\r\n');
   if (contentType != null) {
     h.write('Content-Type: $contentType\r\n');

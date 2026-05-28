@@ -129,11 +129,7 @@ abstract base class StreamSipTransportBase implements SipTransport {
         // (typical: aborted TLS handshake). Surface as a transport
         // event keyed to our own local endpoint and keep listening.
         _events?.add(
-          TransportParseError(
-            source: _local!,
-            error: e,
-            bytesReceived: 0,
-          ),
+          TransportParseError(source: _local!, error: e, bytesReceived: 0),
         );
       },
     );
@@ -188,11 +184,7 @@ abstract base class StreamSipTransportBase implements SipTransport {
       (chunk) => _onChunk(conn, chunk),
       onError: (Object e, StackTrace st) {
         _events?.add(
-          TransportParseError(
-            source: conn.remote,
-            error: e,
-            bytesReceived: 0,
-          ),
+          TransportParseError(source: conn.remote, error: e, bytesReceived: 0),
         );
         _dropConnection(conn);
       },
@@ -293,8 +285,8 @@ class _StreamConn {
     required this.socket,
     required this.remote,
     required int maxMessageBytes,
-  })  : framer = SipStreamFramer(maxMessageBytes: maxMessageBytes),
-        lastActivity = DateTime.now();
+  }) : framer = SipStreamFramer(maxMessageBytes: maxMessageBytes),
+       lastActivity = DateTime.now();
 
   final Socket socket;
   final Endpoint remote;

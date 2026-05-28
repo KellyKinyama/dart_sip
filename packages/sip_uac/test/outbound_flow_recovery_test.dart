@@ -131,40 +131,42 @@ void main() {
       );
     });
 
-    test('fires recover once on reaching threshold consecutive failures',
-        () async {
-      var calls = 0;
-      final recovery = OutboundFlowRecovery(
-        pinger: pinger,
-        recover: () async => calls++,
-        threshold: 2,
-      )..start();
-      addTearDown(recovery.stop);
-      pinger.start();
+    test(
+      'fires recover once on reaching threshold consecutive failures',
+      () async {
+        var calls = 0;
+        final recovery = OutboundFlowRecovery(
+          pinger: pinger,
+          recover: () async => calls++,
+          threshold: 2,
+        )..start();
+        addTearDown(recovery.stop);
+        pinger.start();
 
-      // Probe 1 → fails (counter 1, below threshold).
-      ticks.add(null);
-      await _pump();
-      scheduler.advance(const Duration(seconds: 64));
-      await _pump();
-      expect(calls, 0);
+        // Probe 1 → fails (counter 1, below threshold).
+        ticks.add(null);
+        await _pump();
+        scheduler.advance(const Duration(seconds: 64));
+        await _pump();
+        expect(calls, 0);
 
-      // Probe 2 → fails (counter 2, hits threshold).
-      ticks.add(null);
-      await _pump();
-      scheduler.advance(const Duration(seconds: 64));
-      await _pump();
-      expect(calls, 1);
-      expect(recovery.recoveryCount, 1);
+        // Probe 2 → fails (counter 2, hits threshold).
+        ticks.add(null);
+        await _pump();
+        scheduler.advance(const Duration(seconds: 64));
+        await _pump();
+        expect(calls, 1);
+        expect(recovery.recoveryCount, 1);
 
-      // Probe 3 → fails again. Already fired; must NOT re-fire while still
-      // failing — recover runs once per dead-flow episode.
-      ticks.add(null);
-      await _pump();
-      scheduler.advance(const Duration(seconds: 64));
-      await _pump();
-      expect(calls, 1);
-    });
+        // Probe 3 → fails again. Already fired; must NOT re-fire while still
+        // failing — recover runs once per dead-flow episode.
+        ticks.add(null);
+        await _pump();
+        scheduler.advance(const Duration(seconds: 64));
+        await _pump();
+        expect(calls, 1);
+      },
+    );
 
     test('re-arms after a successful probe and fires again', () async {
       var calls = 0;

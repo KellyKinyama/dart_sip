@@ -433,8 +433,15 @@ dart test
   re-armed only after a subsequent successful probe, so a
   dead flow cannot trigger a reconnect storm. 5 new tests
   (275 across the workspace). ✅
-- **Phase 33+** — TLS-side B2BUA integration test, registrar
-  example wired to `JsonFileLocationService`. Pending.
+- **Phase 33** — TLS loopback B2BUA integration test:
+  same end-to-end INVITE / 200 / ACK / BYE / 200 shape as
+  the Phase 30 TCP test but over `TlsSipTransport` with a
+  self-signed cert fixture, proving framing + handshake +
+  bridging hold up under TLS. 1 new test (276 across the
+  workspace). ✅
+- **Phase 34+** — Registrar example wired to
+  `JsonFileLocationService`, UAC convenience wiring for
+  KeepAlivePinger + OutboundFlowRecovery. Pending.
 
 Try the OPTIONS responder:
 
