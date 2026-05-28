@@ -280,8 +280,23 @@ dart test
   unit tests didn't pin (sendResponse after Confirmed, non-INVITE
   server parked in Proceeding) — now codified in the test's
   finalize step. 4 new tests (240 across the workspace). ✅
-- **Phase 20+** — B2BUA glue, SIP OPTIONS keep-alive (RFC 5626).
-  Pending.
+- **Phase 20** — Minimal B2BUA package (`sip_b2bua`). New
+  `B2bua` glues a `TransactionalUasRunner` (A-leg) to a
+  `TransactionalUacRunner` (B-leg) through a pluggable
+  `routeInvite` callback. Happy path: A-side INVITE arrives →
+  100 Trying back to caller → fresh INVITE minted toward the
+  routed destination on the B-side transport (new Call-ID /
+  Via / From-tag; body and Content-Type mirrored) →
+  provisional responses 1xx are relayed back to A → on 2xx
+  the B-leg ACK is emitted end-to-end and a 200 OK with the
+  callee's body is sent on the A-leg; on non-2xx final the
+  code/reason are mirrored. Null route yields 404. 3 new tests
+  (243 across the workspace). Out of scope for this slice:
+  BYE / CANCEL / re-INVITE bridging and mid-dialog request
+  forwarding — deferred to Phase 21. ✅
+- **Phase 21+** — BYE / CANCEL / re-INVITE bridging in
+  `sip_b2bua`, SIP OPTIONS keep-alive (RFC 5626), TCP/TLS
+  transport. Pending.
 
 Try the OPTIONS responder:
 

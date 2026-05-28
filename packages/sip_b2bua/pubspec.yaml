@@ -1,0 +1,26 @@
+name: sip_b2bua
+description: Minimal back-to-back user agent (B2BUA) — wires a TransactionalUasRunner (A-leg ingress) and a TransactionalUacRunner (B-leg egress) and bridges INVITE / response / final-response.
+version: 0.0.1
+publish_to: none
+
+environment:
+  sdk: ^3.5.0
+
+dependencies:
+  meta: ^1.15.0
+  sip_core:
+    path: ../sip_core
+  sip_dialog:
+    path: ../sip_dialog
+  sip_transaction:
+    path: ../sip_transaction
+  sip_transport:
+    path: ../sip_transport
+  sip_uac:
+    path: ../sip_uac
+  sip_uas:
+    path: ../sip_uas
+
+dev_dependencies:
+  lints: ^5.0.0
+  test: ^1.25.0
