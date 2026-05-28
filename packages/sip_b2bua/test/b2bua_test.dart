@@ -146,6 +146,68 @@ String _buildNonFinalForBLegInvite(
       'Content-Length: 0\r\n\r\n';
 }
 
+/// Build a 200 OK for an arbitrary B-leg request (BYE / CANCEL).
+String _build200ForBLegRequest(SipRequest req, {String? toTag}) {
+  final viaLines = StringBuffer();
+  for (final h in req.headersOf('via')) {
+    viaLines.write('Via: ${h.value()}\r\n');
+  }
+  final to = req.firstHeader('to')!.value();
+  final from = req.firstHeader('from')!.value();
+  final callId = req.callId!;
+  final cseq = req.firstHeader('cseq')!.value();
+  final toLine = toTag == null ? to : '$to;tag=$toTag';
+  return 'SIP/2.0 200 OK\r\n'
+      '$viaLines'
+      'From: $from\r\n'
+      'To: $toLine\r\n'
+      'Call-ID: $callId\r\n'
+      'CSeq: $cseq\r\n'
+      'Content-Length: 0\r\n\r\n';
+}
+
+String _aLegByeFor200(
+  SipResponse aLeg200, {
+  String branch = 'z9hG4bK-a-bye-1',
+  int cseq = 2,
+}) {
+  // BYE flows in the same direction as the INVITE (caller→B2BUA).
+  // From = original A-side From (caller), with caller's tag.
+  // To = the A-side 200 OK's To (with the B2BUA's minted tag).
+  final from = aLeg200.firstHeader('from')!.value();
+  final to = aLeg200.firstHeader('to')!.value();
+  final callId = aLeg200.callId!;
+  final contact = aLeg200.firstHeader('contact')!.value();
+  // Request-URI is the remote target (the B2BUA's A-leg contact).
+  final uri = contact.replaceAll(RegExp(r'^<|>$'), '');
+  return 'BYE $uri SIP/2.0\r\n'
+      'Via: SIP/2.0/UDP 192.0.2.10:5060;branch=$branch\r\n'
+      'Max-Forwards: 70\r\n'
+      'From: $from\r\n'
+      'To: $to\r\n'
+      'Call-ID: $callId\r\n'
+      'CSeq: $cseq BYE\r\n'
+      'Content-Length: 0\r\n\r\n';
+}
+
+/// CANCEL the original INVITE (same Call-ID / From-tag / To-no-tag /
+/// CSeq number; CSeq method is CANCEL; same top-Via branch).
+String _aLegCancelFor(SipRequest invite) {
+  final via = invite.firstHeader('via')!.value();
+  final from = invite.firstHeader('from')!.value();
+  final to = invite.firstHeader('to')!.value();
+  final callId = invite.callId!;
+  final cseqNum = invite.parseCSeq().sequence;
+  return 'CANCEL ${invite.requestUri} SIP/2.0\r\n'
+      'Via: $via\r\n'
+      'Max-Forwards: 70\r\n'
+      'From: $from\r\n'
+      'To: $to\r\n'
+      'Call-ID: $callId\r\n'
+      'CSeq: $cseqNum CANCEL\r\n'
+      'Content-Length: 0\r\n\r\n';
+}
+
 void main() {
   group('B2bua', () {
     late _FakeTransport aT;
@@ -295,6 +357,142 @@ void main() {
           .toList();
       expect(aFinals, hasLength(1));
       expect(aFinals.single.statusCode, 404);
+    });
+
+    test('bridges A-leg BYE to B-leg on an established call', () async {
+      b2bua = B2bua(
+        aTransport: aT,
+        bTransport: bT,
+        aLocalContact: _aContact,
+        bLocalContact: _bContact,
+        routeInvite: (_) async => B2buaRoute(
+          destination: _bPeerEp,
+          requestUri: SipUri.parse('sip:bob@192.0.2.20:5060'),
+          to: NameAddr.parse('<sip:bob@192.0.2.20:5060>'),
+        ),
+      );
+      await b2bua.start();
+
+      // 1. Establish the call.
+      aT.receive(_aLegInvite());
+      await _pump();
+      final bInvite = _parser.parse(bT.sent.single.bytes) as SipRequest;
+      bT.receive(_build200ForBLegInvite(bInvite, toTag: 'bob-tag'));
+      await _pump();
+
+      final aLeg200 = aT.sent
+          .map((m) => _parser.parse(m.bytes))
+          .whereType<SipResponse>()
+          .firstWhere((r) => r.statusCode == 200);
+
+      // Snapshot what each transport has sent so far; the BYE/200 will
+      // append to these.
+      final bSentBefore = bT.sent.length;
+      final aSentBefore = aT.sent.length;
+
+      // 2. Caller sends BYE on the established dialog.
+      aT.receive(_aLegByeFor200(aLeg200));
+      await _pump();
+
+      // 3. B-leg saw a BYE forwarded by the B2BUA.
+      final bNew = bT.sent
+          .skip(bSentBefore)
+          .map((m) => _parser.parse(m.bytes))
+          .whereType<SipRequest>()
+          .toList();
+      expect(bNew.where((r) => r.method == 'BYE'), hasLength(1));
+      final bBye = bNew.firstWhere((r) => r.method == 'BYE');
+      // BYE rides the B-leg dialog: Call-ID matches the B-leg INVITE.
+      expect(bBye.callId, bInvite.callId);
+
+      // 4. Callee answers the BYE.
+      bT.receive(_build200ForBLegRequest(bBye));
+      await _pump();
+
+      // 5. A-leg saw 200 OK for the BYE.
+      final aNew = aT.sent
+          .skip(aSentBefore)
+          .map((m) => _parser.parse(m.bytes))
+          .whereType<SipResponse>()
+          .toList();
+      expect(aNew.where((r) => r.statusCode == 200), isNotEmpty,
+          reason: 'A-leg should see 200 OK to BYE');
+    });
+
+    test('bridges A-leg CANCEL to B-leg before the INVITE is answered',
+        () async {
+      b2bua = B2bua(
+        aTransport: aT,
+        bTransport: bT,
+        aLocalContact: _aContact,
+        bLocalContact: _bContact,
+        routeInvite: (_) async => B2buaRoute(
+          destination: _bPeerEp,
+          requestUri: SipUri.parse('sip:bob@192.0.2.20:5060'),
+          to: NameAddr.parse('<sip:bob@192.0.2.20:5060>'),
+        ),
+      );
+      await b2bua.start();
+
+      // 1. Caller INVITEs. B-leg INVITE goes out, but callee does not
+      //    answer yet.
+      final aInviteWire = _aLegInvite();
+      aT.receive(aInviteWire);
+      await _pump();
+      final aInvite = _parser.parse(
+        Uint8List.fromList(utf8.encode(aInviteWire)),
+      ) as SipRequest;
+      final bInvite = _parser.parse(bT.sent.single.bytes) as SipRequest;
+      expect(bInvite.method, 'INVITE');
+
+      // 2. Caller CANCELs before the callee answers.
+      aT.receive(_aLegCancelFor(aInvite));
+      await _pump();
+
+      // 3. B-leg saw a CANCEL with the same Call-ID as the B-leg
+      //    INVITE.
+      final bRequests = bT.sent
+          .map((m) => _parser.parse(m.bytes))
+          .whereType<SipRequest>()
+          .toList();
+      final bCancels = bRequests.where((r) => r.method == 'CANCEL').toList();
+      expect(bCancels, hasLength(1));
+      expect(bCancels.single.callId, bInvite.callId);
+
+      // 4. Callee answers the CANCEL (200 OK) and 487s the INVITE.
+      bT.receive(_build200ForBLegRequest(bCancels.single));
+      bT.receive(_buildNonFinalForBLegInvite(
+        bInvite,
+        code: 487,
+        reason: 'Request Terminated',
+      ));
+      await _pump();
+
+      // 5. A-leg saw a 200 OK to its CANCEL and a 487 to its INVITE.
+      final aResponses = aT.sent
+          .map((m) => _parser.parse(m.bytes))
+          .whereType<SipResponse>()
+          .toList();
+      // 200 to CANCEL: matches the CSeq method = CANCEL.
+      expect(
+        aResponses.where(
+          (r) =>
+              r.statusCode == 200 &&
+              r.parseCSeq().method == 'CANCEL',
+        ),
+        hasLength(1),
+        reason: 'A-leg should see 200 OK to CANCEL',
+      );
+      // 487 to INVITE: CSeq method = INVITE.
+      expect(
+        aResponses.where(
+          (r) =>
+              r.statusCode == 487 &&
+              r.parseCSeq().method == 'INVITE',
+        ),
+        hasLength(1),
+        reason: 'A-leg INVITE should be answered 487 Request Terminated',
+      );
     });
   });
 }

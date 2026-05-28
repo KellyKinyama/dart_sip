@@ -294,9 +294,23 @@ dart test
   (243 across the workspace). Out of scope for this slice:
   BYE / CANCEL / re-INVITE bridging and mid-dialog request
   forwarding — deferred to Phase 21. ✅
-- **Phase 21+** — BYE / CANCEL / re-INVITE bridging in
-  `sip_b2bua`, SIP OPTIONS keep-alive (RFC 5626), TCP/TLS
-  transport. Pending.
+- **Phase 21** — BYE / CANCEL bridging in `sip_b2bua`. The B2BUA
+  now wires `onInDialogRequest` and `onNonDialogRequest` on the
+  A-side UAS so a caller-initiated BYE on the established dialog
+  is forwarded as a fresh BYE on the B-leg (built via
+  `Dialog.buildRequest` and shipped through a managed non-INVITE
+  client transaction); the B-leg response is mirrored back to the
+  A-leg and both dialogs are terminated on 2xx. A caller-initiated
+  CANCEL before the INVITE is answered is matched by Call-ID to
+  the in-flight B-leg INVITE handle, `bHandle.cancel()` is fired,
+  and the A-leg sees 200 OK to the CANCEL plus the eventual 487
+  Request Terminated to the INVITE. 2 new tests (245 across the
+  workspace). Out of scope for this slice and deferred to
+  Phase 22: callee-initiated BYE / CANCEL (B→A direction),
+  re-INVITE / UPDATE bridging, OPTIONS keep-alive, TCP / TLS. ✅
+- **Phase 22+** — Callee-initiated BYE / CANCEL bridging (B→A
+  direction), re-INVITE / UPDATE bridging, SIP OPTIONS keep-alive
+  (RFC 5626), TCP / TLS transport. Pending.
 
 Try the OPTIONS responder:
 
