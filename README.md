@@ -439,9 +439,19 @@ dart test
   self-signed cert fixture, proving framing + handshake +
   bridging hold up under TLS. 1 new test (276 across the
   workspace). ✅
-- **Phase 34+** — Registrar example wired to
-  `JsonFileLocationService`, UAC convenience wiring for
-  KeepAlivePinger + OutboundFlowRecovery. Pending.
+- **Phase 34** — Registrar example rewired to persistent
+  storage: `packages/sip_registrar/example/registrar_server.dart`
+  now opens a `JsonFileLocationService` (default path
+  `bindings.json`, overridable third CLI arg), so a softphone
+  registration survives process restart. Backed by a new
+  end-to-end integration test that drives a REGISTER through
+  `RegistrarRunner` + `JsonFileLocationService`, asserts the
+  on-disk store materialised, then re-opens the file in a
+  fresh service and recovers the same binding. 1 new test
+  (277 across the workspace). ✅
+- **Phase 35+** — UAC convenience wiring for
+  `KeepAlivePinger` + `OutboundFlowRecovery`, WS/WSS
+  loopback B2BUA test. Pending.
 
 Try the OPTIONS responder:
 
