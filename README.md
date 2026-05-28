@@ -308,9 +308,24 @@ dart test
   workspace). Out of scope for this slice and deferred to
   Phase 22: callee-initiated BYE / CANCEL (B→A direction),
   re-INVITE / UPDATE bridging, OPTIONS keep-alive, TCP / TLS. ✅
-- **Phase 22+** — Callee-initiated BYE / CANCEL bridging (B→A
-  direction), re-INVITE / UPDATE bridging, SIP OPTIONS keep-alive
-  (RFC 5626), TCP / TLS transport. Pending.
+- **Phase 22** — Callee-initiated BYE bridging (B→A direction).
+  The B2BUA now also instantiates a `TransactionalUasRunner` on
+  the B-side transport (sharing the B-side dialog store with the
+  existing B-side UAC runner) plus a `TransactionalUacRunner` on
+  the A-side transport (sharing the A-side dialog store with the
+  A-side UAS runner). When a BYE arrives on the B-side dialog the
+  bridge is looked up by B-side `DialogId`, a fresh BYE is built
+  via `Dialog.buildRequest` on the A-side dialog and shipped
+  through a managed non-INVITE client transaction on the A-side
+  transport; the A-side response is mirrored back as the B-leg
+  BYE response and both dialogs are torn down on 2xx. The bridge
+  cleanup is symmetric across `_takeBridgeByADialog` /
+  `_takeBridgeByBDialog`, so terminating from either side removes
+  both mappings. 1 new test (246 across the workspace). Out of
+  scope for this slice and deferred to Phase 23: re-INVITE /
+  UPDATE bridging, OPTIONS keep-alive, TCP / TLS. ✅
+- **Phase 23+** — Re-INVITE / UPDATE bridging, SIP OPTIONS
+  keep-alive (RFC 5626), TCP / TLS transport. Pending.
 
 Try the OPTIONS responder:
 

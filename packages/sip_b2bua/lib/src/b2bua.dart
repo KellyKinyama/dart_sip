@@ -47,10 +47,11 @@ typedef B2buaRouteFn = FutureOr<B2buaRoute?> Function(
 
 /// Minimal back-to-back user agent.
 ///
-/// The B2BUA owns both legs end-to-end: it builds and starts its own
-/// [TransactionalUasRunner] (A-leg ingress) and
-/// [TransactionalUacRunner] (B-leg egress) so it can wire the INVITE
-/// handler at construction time.
+/// Wires a full UAS + UAC pair on the A-side (transport ingress for
+/// the caller) and a full UAS + UAC pair on the B-side (egress
+/// toward the callee, plus ingress for callee-initiated in-dialog
+/// requests). Both sides share their dialog store across their
+/// runners so dialog lookups work end-to-end.
 ///
 /// Bridging implemented:
 ///   * A-leg INVITE → [routeInvite] → 100 Trying on A-leg → fresh
@@ -60,16 +61,17 @@ typedef B2buaRouteFn = FutureOr<B2buaRoute?> Function(
 ///     A-leg with the B-leg's response body and Content-Type.
 ///   * B-leg non-2xx final → status/reason mirrored on the A-leg.
 ///   * A-leg CANCEL (before INVITE is answered) → CANCEL on the
-///     B-leg, 200 OK to the CANCEL on the A-leg, the resulting B-leg
-///     487 is mirrored as the INVITE's final response.
-///   * A-leg BYE (on an established call) → BYE on the B-leg, B-leg
-///     response mirrored back as the BYE response; both dialogs are
-///     terminated on 2xx.
+///     B-leg; resulting 487 is mirrored as the INVITE's final
+///     response.
+///   * A-leg BYE → BYE on the B-leg; response mirrored back.
+///   * B-leg BYE (callee hangs up first) → BYE on the A-leg; response
+///     mirrored back.
 ///   * No route → 404 on the A-leg; setup / transport failure → 500.
 ///
-/// Out of scope (follow-up phase): B-leg-initiated BYE / CANCEL
-/// (callee hangs up first), re-INVITE / UPDATE bridging, header /
-/// body rewriting hooks, OPTIONS keep-alive.
+/// Out of scope (follow-up phase): callee-initiated CANCEL bridging
+/// before INVITE is answered (in practice the B-leg INVITE absorbs
+/// the cancel via its 487 final, which is already mirrored),
+/// re-INVITE / UPDATE bridging, OPTIONS keep-alive, TCP / TLS.
 final class B2bua {
   B2bua({
     required this.aTransport,
@@ -87,7 +89,15 @@ final class B2bua {
         _bDialogStore = bDialogStore ?? InMemoryDialogStore(),
         _scheduler = scheduler,
         _timers = timers {
-    uac = TransactionalUacRunner(
+    aUac = TransactionalUacRunner(
+      transport: aTransport,
+      localContact: aLocalContact,
+      scheduler: _scheduler,
+      timers: _timers,
+      dialogStore: _aDialogStore,
+      onError: onError,
+    );
+    bUac = TransactionalUacRunner(
       transport: bTransport,
       localContact: bLocalContact,
       scheduler: _scheduler,
@@ -95,15 +105,24 @@ final class B2bua {
       dialogStore: _bDialogStore,
       onError: onError,
     );
-    uas = TransactionalUasRunner(
+    aUas = TransactionalUasRunner(
       transport: aTransport,
       dialogStore: _aDialogStore,
       localContact: aLocalContact,
       scheduler: _scheduler,
       timers: _timers,
-      onInvite: _onInvite,
-      onInDialogRequest: _onInDialogRequest,
-      onNonDialogRequest: _onNonDialogRequest,
+      onInvite: _onAInvite,
+      onInDialogRequest: _onALegInDialog,
+      onNonDialogRequest: _onALegNonDialog,
+      onError: onError,
+    );
+    bUas = TransactionalUasRunner(
+      transport: bTransport,
+      dialogStore: _bDialogStore,
+      localContact: bLocalContact,
+      scheduler: _scheduler,
+      timers: _timers,
+      onInDialogRequest: _onBLegInDialog,
       onError: onError,
     );
   }
@@ -121,16 +140,25 @@ final class B2bua {
   final Scheduler _scheduler;
   final SipTimers _timers;
 
-  late final TransactionalUasRunner uas;
-  late final TransactionalUacRunner uac;
+  late final TransactionalUasRunner aUas;
+  late final TransactionalUasRunner bUas;
+  late final TransactionalUacRunner aUac;
+  late final TransactionalUacRunner bUac;
+
+  /// Back-compat alias for `aUas` (was the only UAS pre-Phase 22).
+  TransactionalUasRunner get uas => aUas;
+
+  /// Back-compat alias for `bUac` (was the only UAC pre-Phase 22).
+  TransactionalUacRunner get uac => bUac;
 
   // In-progress A-leg INVITEs, keyed by A-leg Call-ID. Lets CANCEL
   // on the A-leg find the matching B-leg INVITE handle.
   final Map<String, UacInviteHandle> _pendingByACallId = {};
 
-  // Confirmed bridges, keyed by A-side DialogId. Lets a mid-dialog
-  // A-leg BYE find the matching B-leg dialog.
+  // Confirmed bridges, keyed by both A-side and B-side DialogId.
+  // Lets a mid-dialog BYE from either leg find its peer.
   final Map<DialogId, _BridgedCall> _confirmedByADialogId = {};
+  final Map<DialogId, _BridgedCall> _confirmedByBDialogId = {};
 
   var _started = false;
   var _stopped = false;
@@ -139,23 +167,30 @@ final class B2bua {
     if (_started) throw StateError('B2bua already started');
     if (_stopped) throw StateError('B2bua already stopped');
     _started = true;
-    uac.start();
-    await uas.start();
+    aUac.start();
+    bUac.start();
+    await aUas.start();
+    await bUas.start();
   }
 
   Future<void> stop() async {
     if (_stopped) return;
     _stopped = true;
-    await uas.stop();
-    await uac.stop();
+    await aUas.stop();
+    await bUas.stop();
+    await aUac.stop();
+    await bUac.stop();
   }
 
-  Future<UasReply> _onInvite(
+  // ---------------- A-leg INVITE handler ----------------
+
+  Future<UasReply> _onAInvite(
     InboundSipMessage inbound,
     UasInviteContext ctx,
   ) async {
     final inviteReq = inbound.message as SipRequest;
     final aCallId = inviteReq.callId!;
+    final aDestination = inbound.source;
     final B2buaRoute? route;
     try {
       route = await routeInvite(inbound);
@@ -187,7 +222,7 @@ final class B2bua {
 
     final UacInviteHandle bHandle;
     try {
-      bHandle = await uac.invite(outReq, route.destination);
+      bHandle = await bUac.invite(outReq, route.destination);
     } catch (e, st) {
       onError?.call(e, st);
       return UasReply.status(500, 'Server Internal Error');
@@ -215,11 +250,14 @@ final class B2bua {
         }
         final bDialog = bHandle.dialog;
         if (bDialog != null) {
-          _confirmedByADialogId[ctx.dialog.id] = _BridgedCall(
+          final bridge = _BridgedCall(
             aDialog: ctx.dialog,
             bDialog: bDialog,
+            aDestination: aDestination,
             bDestination: bHandle.ctx.destination,
           );
+          _confirmedByADialogId[ctx.dialog.id] = bridge;
+          _confirmedByBDialogId[bDialog.id] = bridge;
         }
         final ct = fin.firstHeader('content-type')?.value().trim();
         return UasReply.ok(body: fin.bodyBytes(), contentType: ct);
@@ -234,7 +272,9 @@ final class B2bua {
     }
   }
 
-  Future<UasReply> _onInDialogRequest(
+  // ---------------- A-leg in-dialog (caller → callee) ----------------
+
+  Future<UasReply> _onALegInDialog(
     Dialog aDialog,
     InboundSipMessage inbound,
   ) async {
@@ -242,25 +282,32 @@ final class B2bua {
     if (req.method != 'BYE') {
       return UasReply.status(405, 'Method Not Allowed');
     }
-    final bridge = _confirmedByADialogId.remove(aDialog.id);
+    final bridge = _takeBridgeByADialog(aDialog.id);
     if (bridge == null) {
       return UasReply.status(481, 'Call/Transaction Does Not Exist');
     }
     try {
-      final fin = await _sendByeOnBLeg(bridge);
-      final code = fin.statusCode;
-      if (code >= 200 && code < 300) {
+      final fin = await _sendByeOnDialog(
+        transport: bTransport,
+        manager: bUac.manager,
+        dialog: bridge.bDialog,
+        localContact: bLocalContact,
+        destination: bridge.bDestination,
+      );
+      if (fin.statusCode >= 200 && fin.statusCode < 300) {
         bridge.bDialog.terminate();
         _bDialogStore.remove(bridge.bDialog.id);
       }
-      return UasReply.status(code, fin.reasonPhrase);
+      return UasReply.status(fin.statusCode, fin.reasonPhrase);
     } catch (e, st) {
       onError?.call(e, st);
       return UasReply.status(500, 'Server Internal Error');
     }
   }
 
-  Future<UasReply> _onNonDialogRequest(InboundSipMessage inbound) async {
+  // ---------------- A-leg non-dialog (caller-initiated CANCEL) -------
+
+  Future<UasReply> _onALegNonDialog(InboundSipMessage inbound) async {
     final req = inbound.message as SipRequest;
     if (req.method != 'CANCEL') {
       return UasReply.status(405, 'Method Not Allowed');
@@ -282,8 +329,61 @@ final class B2bua {
     return UasReply.ok();
   }
 
-  Future<SipResponse> _sendByeOnBLeg(_BridgedCall bridge) async {
-    final sentBy = bTransport.localEndpoint;
+  // ---------------- B-leg in-dialog (callee → caller) ----------------
+
+  Future<UasReply> _onBLegInDialog(
+    Dialog bDialog,
+    InboundSipMessage inbound,
+  ) async {
+    final req = inbound.message as SipRequest;
+    if (req.method != 'BYE') {
+      return UasReply.status(405, 'Method Not Allowed');
+    }
+    final bridge = _takeBridgeByBDialog(bDialog.id);
+    if (bridge == null) {
+      return UasReply.status(481, 'Call/Transaction Does Not Exist');
+    }
+    try {
+      final fin = await _sendByeOnDialog(
+        transport: aTransport,
+        manager: aUas.manager,
+        dialog: bridge.aDialog,
+        localContact: aLocalContact,
+        destination: bridge.aDestination,
+      );
+      if (fin.statusCode >= 200 && fin.statusCode < 300) {
+        bridge.aDialog.terminate();
+        _aDialogStore.remove(bridge.aDialog.id);
+      }
+      return UasReply.status(fin.statusCode, fin.reasonPhrase);
+    } catch (e, st) {
+      onError?.call(e, st);
+      return UasReply.status(500, 'Server Internal Error');
+    }
+  }
+
+  _BridgedCall? _takeBridgeByADialog(DialogId aId) {
+    final bridge = _confirmedByADialogId.remove(aId);
+    if (bridge != null) _confirmedByBDialogId.remove(bridge.bDialog.id);
+    return bridge;
+  }
+
+  _BridgedCall? _takeBridgeByBDialog(DialogId bId) {
+    final bridge = _confirmedByBDialogId.remove(bId);
+    if (bridge != null) _confirmedByADialogId.remove(bridge.aDialog.id);
+    return bridge;
+  }
+
+  // ---------------- BYE sender ----------------
+
+  Future<SipResponse> _sendByeOnDialog({
+    required SipTransport transport,
+    required TransactionManager manager,
+    required Dialog dialog,
+    required NameAddr localContact,
+    required Endpoint destination,
+  }) async {
+    final sentBy = transport.localEndpoint;
     final via = ViaHeader(
       protocolName: 'SIP',
       protocolVersion: '2.0',
@@ -294,17 +394,17 @@ final class B2bua {
         MapEntry('branch', '$_magicCookie${_freshToken(7)}'),
       ]),
     );
-    final bytes = bridge.bDialog.buildRequest(
+    final bytes = dialog.buildRequest(
       method: 'BYE',
       via: via,
-      contact: bLocalContact,
+      contact: localContact,
     );
     final parsed = _parser.parse(bytes) as SipRequest;
     final completer = Completer<SipResponse>();
-    final tx = uac.manager.createNonInviteClient(
+    final tx = manager.createNonInviteClient(
       request: parsed,
       requestBytes: Uint8List.fromList(bytes),
-      destination: bridge.bDestination,
+      destination: destination,
     );
     final sub = tx.events.listen((evt) {
       if (completer.isCompleted) return;
@@ -313,7 +413,7 @@ final class B2bua {
           completer.complete(response);
         case TransactionTimeoutEvent():
           completer.completeError(
-            StateError('B-leg BYE timed out (Timer F)'),
+            StateError('BYE timed out (Timer F)'),
           );
         case TransportFailureEvent(:final error):
           completer.completeError(error);
@@ -331,9 +431,6 @@ final class B2bua {
 
   static int _tokenCounter = 0;
   static String _freshToken(int len) {
-    // Branch only needs to be unique per transaction; the per-instance
-    // counter combined with the wall clock is plenty for the bridged
-    // BYE — no security claim is made on it.
     final n = ++_tokenCounter;
     final ts = DateTime.now().microsecondsSinceEpoch;
     final raw = '$ts-$n'.codeUnits;
@@ -361,10 +458,12 @@ final class _BridgedCall {
   const _BridgedCall({
     required this.aDialog,
     required this.bDialog,
+    required this.aDestination,
     required this.bDestination,
   });
 
   final Dialog aDialog;
   final Dialog bDialog;
+  final Endpoint aDestination;
   final Endpoint bDestination;
 }

@@ -208,6 +208,31 @@ String _aLegCancelFor(SipRequest invite) {
       'Content-Length: 0\r\n\r\n';
 }
 
+/// Build a callee-initiated BYE on the B-leg dialog established by
+/// [bInvite] and its 200 OK (the 200 OK is rebuilt locally from
+/// [calleeTag] — same as what `_build200ForBLegInvite` returned).
+String _bLegByeFromCallee(
+  SipRequest bInvite, {
+  required String calleeTag,
+  String branch = 'z9hG4bK-b-bye-1',
+  int cseq = 1,
+}) {
+  // From callee's POV the dialog is inverted: From=callee, To=us.
+  final origFrom = bInvite.firstHeader('from')!.value();
+  final origTo = bInvite.firstHeader('to')!.value();
+  final origContact = bInvite.firstHeader('contact')!.value();
+  final callId = bInvite.callId!;
+  final uri = origContact.replaceAll(RegExp(r'^<|>$'), '');
+  return 'BYE $uri SIP/2.0\r\n'
+      'Via: SIP/2.0/UDP 192.0.2.20:5060;branch=$branch\r\n'
+      'Max-Forwards: 70\r\n'
+      'From: $origTo;tag=$calleeTag\r\n'
+      'To: $origFrom\r\n'
+      'Call-ID: $callId\r\n'
+      'CSeq: $cseq BYE\r\n'
+      'Content-Length: 0\r\n\r\n';
+}
+
 void main() {
   group('B2bua', () {
     late _FakeTransport aT;
@@ -492,6 +517,68 @@ void main() {
         ),
         hasLength(1),
         reason: 'A-leg INVITE should be answered 487 Request Terminated',
+      );
+    });
+
+    test('bridges B-leg BYE to A-leg when callee hangs up first', () async {
+      b2bua = B2bua(
+        aTransport: aT,
+        bTransport: bT,
+        aLocalContact: _aContact,
+        bLocalContact: _bContact,
+        routeInvite: (_) async => B2buaRoute(
+          destination: _bPeerEp,
+          requestUri: SipUri.parse('sip:bob@192.0.2.20:5060'),
+          to: NameAddr.parse('<sip:bob@192.0.2.20:5060>'),
+        ),
+      );
+      await b2bua.start();
+
+      // 1. Establish the call.
+      aT.receive(_aLegInvite());
+      await _pump();
+      final bInvite = _parser.parse(bT.sent.single.bytes) as SipRequest;
+      bT.receive(_build200ForBLegInvite(bInvite, toTag: 'bob-tag'));
+      await _pump();
+
+      // Snapshot what each transport has sent so far.
+      final bSentBefore = bT.sent.length;
+      final aSentBefore = aT.sent.length;
+
+      // 2. Callee hangs up: BYE arrives on the B-leg dialog.
+      bT.receive(_bLegByeFromCallee(bInvite, calleeTag: 'bob-tag'));
+      await _pump();
+
+      // 3. A-leg saw a BYE forwarded by the B2BUA toward the caller.
+      final aNew = aT.sent
+          .skip(aSentBefore)
+          .map((m) => _parser.parse(m.bytes))
+          .toList();
+      final aBye = aNew
+          .whereType<SipRequest>()
+          .firstWhere((r) => r.method == 'BYE');
+      // Rides the A-leg dialog: same Call-ID as the original A-leg
+      // INVITE.
+      expect(aBye.callId, 'a-call-1');
+
+      // 4. Caller answers the BYE.
+      aT.receive(_build200ForBLegRequest(aBye));
+      await _pump();
+
+      // 5. B-leg saw 200 OK for the callee's original BYE.
+      final bNew = bT.sent
+          .skip(bSentBefore)
+          .map((m) => _parser.parse(m.bytes))
+          .whereType<SipResponse>()
+          .toList();
+      expect(
+        bNew.where(
+          (r) =>
+              r.statusCode == 200 &&
+              r.parseCSeq().method == 'BYE',
+        ),
+        isNotEmpty,
+        reason: 'B-leg should see 200 OK to its BYE',
       );
     });
   });
