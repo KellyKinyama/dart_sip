@@ -253,8 +253,19 @@ dart test
   `FormatException`, or any uncaught exception. Seeds are
   deterministic per case for reproducibility. 7 new tests
   (235 across the workspace). ✅
-- **Phase 18+** — B2BUA glue, loopback UDP integration test,
-  transaction FSM property tests. Pending.
+- **Phase 18** — Loopback UDP integration. Three real
+  `UdpSipTransport` sockets on `127.0.0.1` (UAC, proxy, UAS) wired
+  to a `StatefulProxy` backed by a real `TransactionManager` +
+  `SystemScheduler`. A raw INVITE is sent from the UAC socket to
+  the proxy; the proxy forwards it to the UAS, which replies 200
+  OK; the proxy then relays the 200 back to the UAC — all through
+  actual datagrams. Asserts the proxy inserted its own Via,
+  decremented Max-Forwards, and popped its Via on the response.
+  Pins the assembled-stack contract end-to-end (transport ↔
+  transaction manager ↔ proxy ↔ wire framing). 1 new test
+  (236 across the workspace). ✅
+- **Phase 19+** — B2BUA glue, transaction FSM property tests,
+  SIP OPTIONS keep-alive (RFC 5626). Pending.
 
 Try the OPTIONS responder:
 
