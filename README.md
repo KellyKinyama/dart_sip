@@ -264,8 +264,24 @@ dart test
   Pins the assembled-stack contract end-to-end (transport ↔
   transaction manager ↔ proxy ↔ wire framing). 1 new test
   (236 across the workspace). ✅
-- **Phase 19+** — B2BUA glue, transaction FSM property tests,
-  SIP OPTIONS keep-alive (RFC 5626). Pending.
+- **Phase 19** — Transaction FSM property tests. New seeded random
+  walks against all four RFC 3261 transaction state machines
+  (`InviteClient`, `NonInviteClient`, `InviteServer`,
+  `NonInviteServer`) — 200 sequences × 12 steps per FSM, 9 600
+  micro-steps total. Each step picks a legal TU / network event
+  (provisional / 2xx / non-2xx final, INVITE retransmit, ACK,
+  time advance) and after every step asserts: at most one
+  `TransactionTerminatedEvent` and it is the LAST event in the
+  stream; for clients at most one `FinalResponseEvent` and one
+  `TransactionTimeoutEvent`; for INVITE server at most one
+  `AckReceivedEvent`. After draining the fake scheduler the FSM
+  must be in `terminated` with zero pending timers. The harness
+  caught two real "well-behaved TU" assumptions that the existing
+  unit tests didn't pin (sendResponse after Confirmed, non-INVITE
+  server parked in Proceeding) — now codified in the test's
+  finalize step. 4 new tests (240 across the workspace). ✅
+- **Phase 20+** — B2BUA glue, SIP OPTIONS keep-alive (RFC 5626).
+  Pending.
 
 Try the OPTIONS responder:
 

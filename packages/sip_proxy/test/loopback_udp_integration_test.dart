@@ -65,10 +65,7 @@ void main() {
         transactionManager: proxyTxMgr,
         resolveRequestUri: (uri) async => uasEp,
       );
-      runner = StatefulProxyRunner(
-        transport: proxyTransport,
-        proxy: proxy,
-      );
+      runner = StatefulProxyRunner(transport: proxyTransport, proxy: proxy);
       await runner.start();
 
       // ---- UAS: respond 200 OK to the INVITE it receives. ----
@@ -86,9 +83,7 @@ void main() {
       final uacGot200 = Completer<SipResponse>();
       uacTransport.incoming.listen((msg) {
         final m = msg.message;
-        if (m is SipResponse &&
-            m.statusCode == 200 &&
-            !uacGot200.isCompleted) {
+        if (m is SipResponse && m.statusCode == 200 && !uacGot200.isCompleted) {
           uacGot200.complete(m);
         }
       });
@@ -104,12 +99,16 @@ void main() {
       );
       await uacTransport.send(invite, proxyTransport.localEndpoint);
 
-      final uasInvite = await uasGotInvite.future
-          .timeout(const Duration(seconds: 3));
+      final uasInvite = await uasGotInvite.future.timeout(
+        const Duration(seconds: 3),
+      );
       // Proxy must have inserted its own Via on top.
       final vias = uasInvite.parseVias();
-      expect(vias.length, greaterThanOrEqualTo(2),
-          reason: 'proxy adds its own Via');
+      expect(
+        vias.length,
+        greaterThanOrEqualTo(2),
+        reason: 'proxy adds its own Via',
+      );
       expect(vias.first.host, '127.0.0.1');
       expect(vias.first.port, proxyTransport.localEndpoint.port);
       // Proxy must have decremented Max-Forwards.
@@ -117,13 +116,17 @@ void main() {
       expect(mfHeader, isNotNull);
       expect(int.parse(mfHeader!.value().trim()), 69);
 
-      final response = await uacGot200.future
-          .timeout(const Duration(seconds: 3));
+      final response = await uacGot200.future.timeout(
+        const Duration(seconds: 3),
+      );
       expect(response.statusCode, 200);
       // Proxy must have popped its own Via on the way back.
       final responseVias = response.headersOf('via').toList();
-      expect(responseVias, hasLength(1),
-          reason: 'proxy pops its own Via on response');
+      expect(
+        responseVias,
+        hasLength(1),
+        reason: 'proxy pops its own Via on response',
+      );
     });
   });
 }
@@ -140,7 +143,8 @@ Uint8List _buildInvite({
   // sent to the proxy. The proxy's resolveRequestUri callback drives
   // next-hop selection (here hard-coded to the UAS endpoint).
   const branch = 'z9hG4bK-loop-uac-1';
-  final wire = 'INVITE sip:bob@$targetHost:$targetPort SIP/2.0\r\n'
+  final wire =
+      'INVITE sip:bob@$targetHost:$targetPort SIP/2.0\r\n'
       'Via: SIP/2.0/UDP $uacHost:$uacPort;branch=$branch;rport\r\n'
       'Max-Forwards: 70\r\n'
       'To: <sip:bob@$targetHost:$targetPort>\r\n'
@@ -159,9 +163,9 @@ Uint8List _build200OkFor(SipRequest invite, {required Endpoint contact}) {
     viaLines.write('Via: ${h.value()}\r\n');
   }
   final toValue = invite.firstHeader('to')!.value();
-  final toFinal =
-      toValue.contains(';tag=') ? toValue : '$toValue;tag=loop-bob';
-  final wire = 'SIP/2.0 200 OK\r\n'
+  final toFinal = toValue.contains(';tag=') ? toValue : '$toValue;tag=loop-bob';
+  final wire =
+      'SIP/2.0 200 OK\r\n'
       '$viaLines'
       'From: ${invite.firstHeader('from')!.value()}\r\n'
       'To: $toFinal\r\n'
