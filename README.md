@@ -485,9 +485,35 @@ dart test
   same end-to-end shape over real `UdpSipTransport`s,
   closing the full transport matrix (UDP / TCP / TLS / WS /
   WSS). 1 new test (283 across the workspace). ✅
-- **Phase 40+** — UAS-side `ManagedKeepAliveFlow` symmetry,
-  registrar example wiring `JsonFileLocationService` +
-  digest behind a single composed runner. Pending.
+- **Phase 40** — UAS-side counterpart to
+  `ManagedKeepAliveFlow`: `InboundFlowWatchdog` (in
+  `sip_uas`) watches `transport.incoming` per source,
+  sweeps on a tick, and drops any pooled stream flow whose
+  last inbound message is older than `idleTimeout` via
+  `StreamSipTransportBase.dropConnection`. Hermetic tests
+  use an injected clock + tick stream against a real
+  `TcpSipTransport` loopback pair. 2 new tests (285 across
+  the workspace). ✅
+- **Phase 41** — Registrar example now optionally binds a
+  TLS edge transport (TLS_PORT / TLS_CERT_FILE /
+  TLS_KEY_FILE env vars), sharing the same Registrar +
+  binding store with the UDP edge. New integration test
+  drives REGISTER over a real `TlsSipTransport` loopback
+  pair (using the self-signed cert fixture) and verifies
+  the binding lands in the location service. 1 new test
+  (286 across the workspace). ✅
+- **Phase 42** — RFC 3263 §4.3 client-side failover:
+  `FailoverSender` in `sip_uac` resolves a target URI to
+  an ordered endpoint list (typically via `SipResolver`)
+  and tries each endpoint in turn, skipping over 503
+  responses and transport-level errors and returning the
+  first usable final response. Non-INVITE only (OPTIONS /
+  MESSAGE / REGISTER); INVITE failover with CANCEL is out
+  of scope here. 4 new tests (290 across the workspace).
+  ✅
+- **Phase 43+** — INVITE-aware failover with CANCEL on
+  retry, UAS-side digest qop=auth-int, RFC 6026
+  invite-server-transaction longevity hardening. Pending.
 
 Try the OPTIONS responder:
 
