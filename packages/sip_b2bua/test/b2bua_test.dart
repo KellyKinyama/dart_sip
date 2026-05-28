@@ -150,7 +150,12 @@ String _buildNonFinalForBLegInvite(
 }
 
 /// Build a 200 OK for an arbitrary B-leg request (BYE / CANCEL).
-String _build200ForBLegRequest(SipRequest req, {String? toTag}) {
+String _build200ForBLegRequest(
+  SipRequest req, {
+  String? toTag,
+  int status = 200,
+  String reason = 'OK',
+}) {
   final viaLines = StringBuffer();
   for (final h in req.headersOf('via')) {
     viaLines.write('Via: ${h.value()}\r\n');
@@ -160,7 +165,7 @@ String _build200ForBLegRequest(SipRequest req, {String? toTag}) {
   final callId = req.callId!;
   final cseq = req.firstHeader('cseq')!.value();
   final toLine = toTag == null ? to : '$to;tag=$toTag';
-  return 'SIP/2.0 200 OK\r\n'
+  return 'SIP/2.0 $status $reason\r\n'
       '$viaLines'
       'From: $from\r\n'
       'To: $toLine\r\n'
@@ -200,6 +205,7 @@ String _aLegInDialogFor200(
   required int cseq,
   String body = '',
   String? contentType,
+  List<MapEntry<String, String>> extraHeaders = const [],
 }) {
   final from = aLeg200.firstHeader('from')!.value();
   final to = aLeg200.firstHeader('to')!.value();
@@ -207,6 +213,10 @@ String _aLegInDialogFor200(
   final contact = aLeg200.firstHeader('contact')!.value();
   final uri = contact.replaceAll(RegExp(r'^<|>$'), '');
   final ct = contentType == null ? '' : 'Content-Type: $contentType\r\n';
+  final extra = StringBuffer();
+  for (final h in extraHeaders) {
+    extra.write('${h.key}: ${h.value}\r\n');
+  }
   final bodyBytes = utf8.encode(body);
   return '$method $uri SIP/2.0\r\n'
       'Via: SIP/2.0/UDP 192.0.2.10:5060;branch=$branch\r\n'
@@ -216,6 +226,7 @@ String _aLegInDialogFor200(
       'Call-ID: $callId\r\n'
       'Contact: <sip:alice@192.0.2.10:5060>\r\n'
       'CSeq: $cseq $method\r\n'
+      '$extra'
       '${ct}Content-Length: ${bodyBytes.length}\r\n\r\n$body';
 }
 
@@ -640,14 +651,16 @@ void main() {
       final aSentBefore = aT.sent.length;
 
       const holdSdp = 'v=0\r\no=alice 3 3 IN IP4 192.0.2.10\r\na=sendonly\r\n';
-      aT.receive(_aLegInDialogFor200(
-        'INVITE',
-        aLeg200,
-        branch: 'z9hG4bK-a-reinv-1',
-        cseq: 2,
-        body: holdSdp,
-        contentType: 'application/sdp',
-      ));
+      aT.receive(
+        _aLegInDialogFor200(
+          'INVITE',
+          aLeg200,
+          branch: 'z9hG4bK-a-reinv-1',
+          cseq: 2,
+          body: holdSdp,
+          contentType: 'application/sdp',
+        ),
+      );
       await _pump();
 
       final bNewReqs = bT.sent
@@ -656,18 +669,22 @@ void main() {
           .whereType<SipRequest>()
           .toList();
       final bReInvite = bNewReqs.firstWhere((r) => r.method == 'INVITE');
-      expect(bReInvite.callId, bInvite.callId,
-          reason: 'rides the established B-leg dialog');
+      expect(
+        bReInvite.callId,
+        bInvite.callId,
+        reason: 'rides the established B-leg dialog',
+      );
       expect(utf8.decode(bReInvite.bodyBytes()), holdSdp);
 
-      const heldAnswer =
-          'v=0\r\no=bob 4 4 IN IP4 192.0.2.20\r\na=recvonly\r\n';
-      bT.receive(_build200ForBLegInvite(
-        bReInvite,
-        toTag: 'bob-tag',
-        body: heldAnswer,
-        contentType: 'application/sdp',
-      ));
+      const heldAnswer = 'v=0\r\no=bob 4 4 IN IP4 192.0.2.20\r\na=recvonly\r\n';
+      bT.receive(
+        _build200ForBLegInvite(
+          bReInvite,
+          toTag: 'bob-tag',
+          body: heldAnswer,
+          contentType: 'application/sdp',
+        ),
+      );
       await _pump();
 
       final bAfter = bT.sent
@@ -686,8 +703,7 @@ void main() {
           .map((m) => _parser.parse(m.bytes))
           .whereType<SipResponse>()
           .firstWhere(
-            (r) =>
-                r.statusCode == 200 && r.parseCSeq().method == 'INVITE',
+            (r) => r.statusCode == 200 && r.parseCSeq().method == 'INVITE',
           );
       expect(utf8.decode(aReInvite200.bodyBytes()), heldAnswer);
     });
@@ -720,14 +736,16 @@ void main() {
       final aSentBefore = aT.sent.length;
 
       const offer = 'v=0\r\no=alice 5 5 IN IP4 192.0.2.10\r\n';
-      aT.receive(_aLegInDialogFor200(
-        'UPDATE',
-        aLeg200,
-        branch: 'z9hG4bK-a-upd-1',
-        cseq: 2,
-        body: offer,
-        contentType: 'application/sdp',
-      ));
+      aT.receive(
+        _aLegInDialogFor200(
+          'UPDATE',
+          aLeg200,
+          branch: 'z9hG4bK-a-upd-1',
+          cseq: 2,
+          body: offer,
+          contentType: 'application/sdp',
+        ),
+      );
       await _pump();
 
       final bUpdate = bT.sent
@@ -759,8 +777,7 @@ void main() {
           .map((m) => _parser.parse(m.bytes))
           .whereType<SipResponse>()
           .firstWhere(
-            (r) =>
-                r.statusCode == 200 && r.parseCSeq().method == 'UPDATE',
+            (r) => r.statusCode == 200 && r.parseCSeq().method == 'UPDATE',
           );
       expect(utf8.decode(aUpdate200.bodyBytes()), answer);
     });
@@ -791,14 +808,16 @@ void main() {
           .firstWhere((r) => r.statusCode == 200);
 
       // 2. Caller sends a re-INVITE.
-      aT.receive(_aLegInDialogFor200(
-        'INVITE',
-        aLeg200,
-        branch: 'z9hG4bK-a-reinv-2',
-        cseq: 2,
-        body: 'v=0\r\no=alice 9 9 IN IP4 192.0.2.10\r\n',
-        contentType: 'application/sdp',
-      ));
+      aT.receive(
+        _aLegInDialogFor200(
+          'INVITE',
+          aLeg200,
+          branch: 'z9hG4bK-a-reinv-2',
+          cseq: 2,
+          body: 'v=0\r\no=alice 9 9 IN IP4 192.0.2.10\r\n',
+          contentType: 'application/sdp',
+        ),
+      );
       await _pump();
       final bReInvite = bT.sent
           .map((m) => _parser.parse(m.bytes))
@@ -806,11 +825,13 @@ void main() {
           .lastWhere((r) => r.method == 'INVITE');
 
       // 3. Callee answers with a NEW Contact (target refresh).
-      bT.receive(_build200ForBLegInvite(
-        bReInvite,
-        toTag: 'bob-tag',
-        contact: '<sip:bob@192.0.2.99:5070>',
-      ));
+      bT.receive(
+        _build200ForBLegInvite(
+          bReInvite,
+          toTag: 'bob-tag',
+          contact: '<sip:bob@192.0.2.99:5070>',
+        ),
+      );
       await _pump();
 
       // 4. Caller hangs up. The B2BUA's forwarded BYE on the B-leg
@@ -829,6 +850,135 @@ void main() {
         'sip:bob@192.0.2.99:5070',
         reason: 'BYE must use the refreshed remote target',
       );
+    });
+
+    test('bridges A-leg REFER to B-leg and mirrors 202 Accepted', () async {
+      b2bua = B2bua(
+        aTransport: aT,
+        bTransport: bT,
+        aLocalContact: _aContact,
+        bLocalContact: _bContact,
+        routeInvite: (_) async => B2buaRoute(
+          destination: _bPeerEp,
+          requestUri: SipUri.parse('sip:bob@192.0.2.20:5060'),
+          to: NameAddr.parse('<sip:bob@192.0.2.20:5060>'),
+        ),
+      );
+      await b2bua.start();
+
+      aT.receive(_aLegInvite());
+      await _pump();
+      final bInvite = _parser.parse(bT.sent.single.bytes) as SipRequest;
+      bT.receive(_build200ForBLegInvite(bInvite, toTag: 'bob-tag'));
+      await _pump();
+      final aLeg200 = aT.sent
+          .map((m) => _parser.parse(m.bytes))
+          .whereType<SipResponse>()
+          .firstWhere((r) => r.statusCode == 200);
+
+      final bSentBefore = bT.sent.length;
+      final aSentBefore = aT.sent.length;
+
+      aT.receive(_aLegInDialogFor200(
+        'REFER',
+        aLeg200,
+        branch: 'z9hG4bK-a-ref-1',
+        cseq: 2,
+        extraHeaders: const [
+          MapEntry('Refer-To', '<sip:carol@example.com>'),
+          MapEntry('Referred-By', '<sip:alice@example.com>'),
+        ],
+      ));
+      await _pump();
+
+      final bRefer = bT.sent
+          .skip(bSentBefore)
+          .map((m) => _parser.parse(m.bytes))
+          .whereType<SipRequest>()
+          .firstWhere((r) => r.method == 'REFER');
+      expect(bRefer.callId, bInvite.callId,
+          reason: 'REFER rides the established B-leg dialog');
+      expect(
+        bRefer.firstHeader('refer-to')?.value(),
+        '<sip:carol@example.com>',
+        reason: 'Refer-To must be forwarded verbatim',
+      );
+      expect(
+        bRefer.firstHeader('referred-by')?.value(),
+        '<sip:alice@example.com>',
+      );
+
+      bT.receive(_build200ForBLegRequest(
+        bRefer,
+        toTag: 'bob-tag',
+        status: 202,
+        reason: 'Accepted',
+      ));
+      await _pump();
+
+      final aRefer202 = aT.sent
+          .skip(aSentBefore)
+          .map((m) => _parser.parse(m.bytes))
+          .whereType<SipResponse>()
+          .firstWhere(
+            (r) => r.parseCSeq().method == 'REFER',
+          );
+      expect(aRefer202.statusCode, 202);
+      expect(aRefer202.reasonPhrase, 'Accepted');
+    });
+
+    test('rejects A-leg REFER without Refer-To with 400', () async {
+      b2bua = B2bua(
+        aTransport: aT,
+        bTransport: bT,
+        aLocalContact: _aContact,
+        bLocalContact: _bContact,
+        routeInvite: (_) async => B2buaRoute(
+          destination: _bPeerEp,
+          requestUri: SipUri.parse('sip:bob@192.0.2.20:5060'),
+          to: NameAddr.parse('<sip:bob@192.0.2.20:5060>'),
+        ),
+      );
+      await b2bua.start();
+
+      aT.receive(_aLegInvite());
+      await _pump();
+      final bInvite = _parser.parse(bT.sent.single.bytes) as SipRequest;
+      bT.receive(_build200ForBLegInvite(bInvite, toTag: 'bob-tag'));
+      await _pump();
+      final aLeg200 = aT.sent
+          .map((m) => _parser.parse(m.bytes))
+          .whereType<SipResponse>()
+          .firstWhere((r) => r.statusCode == 200);
+
+      final bSentBefore = bT.sent.length;
+      final aSentBefore = aT.sent.length;
+
+      aT.receive(_aLegInDialogFor200(
+        'REFER',
+        aLeg200,
+        branch: 'z9hG4bK-a-ref-bad',
+        cseq: 2,
+      ));
+      await _pump();
+
+      // No REFER forwarded to the B leg.
+      final bNewRefers = bT.sent
+          .skip(bSentBefore)
+          .map((m) => _parser.parse(m.bytes))
+          .whereType<SipRequest>()
+          .where((r) => r.method == 'REFER');
+      expect(bNewRefers, isEmpty);
+
+      // A leg sees 400 for its REFER.
+      final aRefer400 = aT.sent
+          .skip(aSentBefore)
+          .map((m) => _parser.parse(m.bytes))
+          .whereType<SipResponse>()
+          .firstWhere(
+            (r) => r.parseCSeq().method == 'REFER',
+          );
+      expect(aRefer400.statusCode, 400);
     });
   });
 }

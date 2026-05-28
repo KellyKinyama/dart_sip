@@ -292,6 +292,8 @@ final class B2bua {
         return _bridgeReInvite(aDialog, req, isAtoB: true);
       case 'UPDATE':
         return _bridgeUpdate(aDialog, req, isAtoB: true);
+      case 'REFER':
+        return _bridgeRefer(aDialog, req, isAtoB: true);
       default:
         return UasReply.status(405, 'Method Not Allowed');
     }
@@ -331,6 +333,8 @@ final class B2bua {
         return _bridgeReInvite(bDialog, req, isAtoB: false);
       case 'UPDATE':
         return _bridgeUpdate(bDialog, req, isAtoB: false);
+      case 'REFER':
+        return _bridgeRefer(bDialog, req, isAtoB: false);
       default:
         return UasReply.status(405, 'Method Not Allowed');
     }
@@ -409,8 +413,7 @@ final class B2bua {
       return UasReply.status(481, 'Call/Transaction Does Not Exist');
     }
     final body = req.bodyBytes();
-    final contentType =
-        req.firstHeader('content-type')?.value().trim();
+    final contentType = req.firstHeader('content-type')?.value().trim();
     try {
       final fin = await _sendInDialogNonInvite(
         transport: route.transport,
@@ -447,8 +450,7 @@ final class B2bua {
       return UasReply.status(481, 'Call/Transaction Does Not Exist');
     }
     final body = req.bodyBytes();
-    final contentType =
-        req.firstHeader('content-type')?.value().trim();
+    final contentType = req.firstHeader('content-type')?.value().trim();
     try {
       final relayed = await _sendInviteOnDialog(
         transport: route.transport,
@@ -478,6 +480,55 @@ final class B2bua {
           body: fin.bodyBytes(),
           contentType: fin.firstHeader('content-type')?.value().trim(),
         );
+      }
+      return UasReply.status(code, fin.reasonPhrase);
+    } catch (e, st) {
+      onError?.call(e, st);
+      return UasReply.status(500, 'Server Internal Error');
+    }
+  }
+
+  /// Bridge a mid-dialog REFER (RFC 3515). The Refer-To and
+  /// (optional) Referred-By headers are forwarded verbatim, along
+  /// with any body and Content-Type. NOTIFY-based implicit
+  /// subscription is intentionally not relayed by this slice; the
+  /// referring leg is expected to drive its own NOTIFYs end-to-end
+  /// once the referred party answers.
+  Future<UasReply> _bridgeRefer(
+    Dialog localDialog,
+    SipRequest req, {
+    required bool isAtoB,
+  }) async {
+    final route = _resolvePeer(localDialog.id, isAtoB: isAtoB);
+    if (route == null) {
+      return UasReply.status(481, 'Call/Transaction Does Not Exist');
+    }
+    final referTo = req.firstHeader('refer-to')?.value();
+    if (referTo == null || referTo.isEmpty) {
+      return UasReply.status(400, 'Missing Refer-To');
+    }
+    final extra = <MapEntry<String, String>>[
+      MapEntry('Refer-To', referTo),
+    ];
+    final referredBy = req.firstHeader('referred-by')?.value();
+    if (referredBy != null) {
+      extra.add(MapEntry('Referred-By', referredBy));
+    }
+    try {
+      final fin = await _sendInDialogNonInvite(
+        transport: route.transport,
+        manager: route.manager,
+        dialog: route.dialog,
+        localContact: route.localContact,
+        destination: route.destination,
+        method: 'REFER',
+        body: req.bodyBytes(),
+        contentType: req.firstHeader('content-type')?.value().trim(),
+        extraHeaders: extra,
+      );
+      final code = fin.statusCode;
+      if (code >= 200 && code < 300) {
+        return UasReply.status(code, fin.reasonPhrase);
       }
       return UasReply.status(code, fin.reasonPhrase);
     } catch (e, st) {
@@ -523,6 +574,7 @@ final class B2bua {
     required String method,
     List<int> body = const [],
     String? contentType,
+    List<MapEntry<String, String>> extraHeaders = const [],
   }) async {
     final bytes = dialog.buildRequest(
       method: method,
@@ -530,6 +582,7 @@ final class B2bua {
       contact: localContact,
       body: body,
       contentType: contentType,
+      extraHeaders: extraHeaders,
     );
     final parsed = _parser.parse(bytes) as SipRequest;
     final completer = Completer<SipResponse>();

@@ -348,8 +348,17 @@ dart test
   requests on that leg target the refreshed contact. Malformed
   or absent Contact leaves the existing target untouched. 1 new
   test (249 across the workspace). ✅
-- **Phase 25+** — REFER bridging, SIP OPTIONS keep-alive
-  (RFC 5626), TCP / TLS transport. Pending.
+- **Phase 25** — REFER bridging in `sip_b2bua` (RFC 3515).
+  Both in-dialog dispatchers now route `REFER` through a new
+  `_bridgeRefer`, which forwards `Refer-To` (and `Referred-By`
+  when present) plus body / Content-Type to the peer leg via
+  the generalized `_sendInDialogNonInvite` (now accepting
+  `extraHeaders`). Missing `Refer-To` is rejected locally with
+  `400`. The implicit `NOTIFY` subscription is intentionally
+  left to the endpoints end-to-end. 2 new tests (251 across
+  the workspace). ✅
+- **Phase 26+** — Implicit-subscription NOTIFY relay, SIP
+  OPTIONS keep-alive (RFC 5626), TCP / TLS transport. Pending.
 
 Try the OPTIONS responder:
 
