@@ -41,9 +41,8 @@ final class B2buaRoute {
 }
 
 /// Route resolver: maps an inbound A-leg INVITE to a B-leg target.
-typedef B2buaRouteFn = FutureOr<B2buaRoute?> Function(
-  InboundSipMessage inbound,
-);
+typedef B2buaRouteFn =
+    FutureOr<B2buaRoute?> Function(InboundSipMessage inbound);
 
 /// Minimal back-to-back user agent.
 ///
@@ -66,12 +65,19 @@ typedef B2buaRouteFn = FutureOr<B2buaRoute?> Function(
 ///   * A-leg BYE → BYE on the B-leg; response mirrored back.
 ///   * B-leg BYE (callee hangs up first) → BYE on the A-leg; response
 ///     mirrored back.
+///   * A-leg re-INVITE / UPDATE → mirrored on the B-leg (body and
+///     Content-Type forwarded verbatim); B-leg final response
+///     mirrored back. On a 2xx re-INVITE the B-leg end-to-end ACK
+///     is sent automatically.
+///   * B-leg re-INVITE / UPDATE (callee-initiated session refresh)
+///     → mirrored on the A-leg with the same rules.
 ///   * No route → 404 on the A-leg; setup / transport failure → 500.
 ///
 /// Out of scope (follow-up phase): callee-initiated CANCEL bridging
 /// before INVITE is answered (in practice the B-leg INVITE absorbs
 /// the cancel via its 487 final, which is already mirrored),
-/// re-INVITE / UPDATE bridging, OPTIONS keep-alive, TCP / TLS.
+/// target-refresh from response Contact, OPTIONS keep-alive,
+/// TCP / TLS.
 final class B2bua {
   B2bua({
     required this.aTransport,
@@ -85,10 +91,10 @@ final class B2bua {
     SipTimers timers = const SipTimers(),
     this.b2buaFrom,
     this.onError,
-  })  : _aDialogStore = aDialogStore ?? InMemoryDialogStore(),
-        _bDialogStore = bDialogStore ?? InMemoryDialogStore(),
-        _scheduler = scheduler,
-        _timers = timers {
+  }) : _aDialogStore = aDialogStore ?? InMemoryDialogStore(),
+       _bDialogStore = bDialogStore ?? InMemoryDialogStore(),
+       _scheduler = scheduler,
+       _timers = timers {
     aUac = TransactionalUacRunner(
       transport: aTransport,
       localContact: aLocalContact,
@@ -209,8 +215,7 @@ final class B2bua {
     }
 
     final body = inviteReq.bodyBytes();
-    final contentType =
-        inviteReq.firstHeader('content-type')?.value().trim();
+    final contentType = inviteReq.firstHeader('content-type')?.value().trim();
     final outReq = OutboundRequest(
       method: 'INVITE',
       requestUri: route.requestUri,
@@ -232,9 +237,10 @@ final class B2bua {
     final sub = bHandle.responses.listen((rsp) {
       final code = rsp.statusCode;
       if (code <= 100 || code >= 200) return;
-      ctx.sendProvisional(
-        UasReply.status(code, rsp.reasonPhrase),
-      ).catchError((Object e, StackTrace st) {
+      ctx.sendProvisional(UasReply.status(code, rsp.reasonPhrase)).catchError((
+        Object e,
+        StackTrace st,
+      ) {
         onError?.call(e, st);
       });
     });
@@ -279,29 +285,15 @@ final class B2bua {
     InboundSipMessage inbound,
   ) async {
     final req = inbound.message as SipRequest;
-    if (req.method != 'BYE') {
-      return UasReply.status(405, 'Method Not Allowed');
-    }
-    final bridge = _takeBridgeByADialog(aDialog.id);
-    if (bridge == null) {
-      return UasReply.status(481, 'Call/Transaction Does Not Exist');
-    }
-    try {
-      final fin = await _sendByeOnDialog(
-        transport: bTransport,
-        manager: bUac.manager,
-        dialog: bridge.bDialog,
-        localContact: bLocalContact,
-        destination: bridge.bDestination,
-      );
-      if (fin.statusCode >= 200 && fin.statusCode < 300) {
-        bridge.bDialog.terminate();
-        _bDialogStore.remove(bridge.bDialog.id);
-      }
-      return UasReply.status(fin.statusCode, fin.reasonPhrase);
-    } catch (e, st) {
-      onError?.call(e, st);
-      return UasReply.status(500, 'Server Internal Error');
+    switch (req.method) {
+      case 'BYE':
+        return _bridgeBye(aDialog, isAtoB: true);
+      case 'INVITE':
+        return _bridgeReInvite(aDialog, req, isAtoB: true);
+      case 'UPDATE':
+        return _bridgeUpdate(aDialog, req, isAtoB: true);
+      default:
+        return UasReply.status(405, 'Method Not Allowed');
     }
   }
 
@@ -313,13 +305,9 @@ final class B2bua {
       return UasReply.status(405, 'Method Not Allowed');
     }
     final callId = req.callId;
-    final bHandle =
-        callId == null ? null : _pendingByACallId[callId];
+    final bHandle = callId == null ? null : _pendingByACallId[callId];
     if (bHandle == null) {
-      return UasReply.status(
-        481,
-        'Call/Transaction Does Not Exist',
-      );
+      return UasReply.status(481, 'Call/Transaction Does Not Exist');
     }
     try {
       await bHandle.cancel();
@@ -336,26 +324,160 @@ final class B2bua {
     InboundSipMessage inbound,
   ) async {
     final req = inbound.message as SipRequest;
-    if (req.method != 'BYE') {
-      return UasReply.status(405, 'Method Not Allowed');
+    switch (req.method) {
+      case 'BYE':
+        return _bridgeBye(bDialog, isAtoB: false);
+      case 'INVITE':
+        return _bridgeReInvite(bDialog, req, isAtoB: false);
+      case 'UPDATE':
+        return _bridgeUpdate(bDialog, req, isAtoB: false);
+      default:
+        return UasReply.status(405, 'Method Not Allowed');
     }
-    final bridge = _takeBridgeByBDialog(bDialog.id);
-    if (bridge == null) {
+  }
+
+  // ---------------- mid-dialog bridges ----------------
+
+  /// Resolve the peer-leg routing for an in-dialog request that
+  /// arrived on the local leg. [isAtoB] is true when the request
+  /// arrived on the A-leg and the relay goes out on the B-leg.
+  _PeerRoute? _resolvePeer(DialogId localId, {required bool isAtoB}) {
+    final bridge = isAtoB
+        ? _confirmedByADialogId[localId]
+        : _confirmedByBDialogId[localId];
+    if (bridge == null) return null;
+    return isAtoB
+        ? _PeerRoute(
+            transport: bTransport,
+            manager: bUac.manager,
+            dialog: bridge.bDialog,
+            localContact: bLocalContact,
+            destination: bridge.bDestination,
+            bridge: bridge,
+          )
+        : _PeerRoute(
+            transport: aTransport,
+            manager: aUas.manager,
+            dialog: bridge.aDialog,
+            localContact: aLocalContact,
+            destination: bridge.aDestination,
+            bridge: bridge,
+          );
+  }
+
+  Future<UasReply> _bridgeBye(
+    Dialog localDialog, {
+    required bool isAtoB,
+  }) async {
+    final route = _resolvePeer(localDialog.id, isAtoB: isAtoB);
+    if (route == null) {
       return UasReply.status(481, 'Call/Transaction Does Not Exist');
     }
+    // BYE terminates the bridge — pull both entries.
+    if (isAtoB) {
+      _takeBridgeByADialog(localDialog.id);
+    } else {
+      _takeBridgeByBDialog(localDialog.id);
+    }
     try {
-      final fin = await _sendByeOnDialog(
-        transport: aTransport,
-        manager: aUas.manager,
-        dialog: bridge.aDialog,
-        localContact: aLocalContact,
-        destination: bridge.aDestination,
+      final fin = await _sendInDialogNonInvite(
+        transport: route.transport,
+        manager: route.manager,
+        dialog: route.dialog,
+        localContact: route.localContact,
+        destination: route.destination,
+        method: 'BYE',
       );
       if (fin.statusCode >= 200 && fin.statusCode < 300) {
-        bridge.aDialog.terminate();
-        _aDialogStore.remove(bridge.aDialog.id);
+        route.dialog.terminate();
+        (isAtoB ? _bDialogStore : _aDialogStore).remove(route.dialog.id);
       }
       return UasReply.status(fin.statusCode, fin.reasonPhrase);
+    } catch (e, st) {
+      onError?.call(e, st);
+      return UasReply.status(500, 'Server Internal Error');
+    }
+  }
+
+  Future<UasReply> _bridgeUpdate(
+    Dialog localDialog,
+    SipRequest req, {
+    required bool isAtoB,
+  }) async {
+    final route = _resolvePeer(localDialog.id, isAtoB: isAtoB);
+    if (route == null) {
+      return UasReply.status(481, 'Call/Transaction Does Not Exist');
+    }
+    final body = req.bodyBytes();
+    final contentType =
+        req.firstHeader('content-type')?.value().trim();
+    try {
+      final fin = await _sendInDialogNonInvite(
+        transport: route.transport,
+        manager: route.manager,
+        dialog: route.dialog,
+        localContact: route.localContact,
+        destination: route.destination,
+        method: 'UPDATE',
+        body: body,
+        contentType: contentType,
+      );
+      final code = fin.statusCode;
+      if (code >= 200 && code < 300) {
+        return UasReply.ok(
+          body: fin.bodyBytes(),
+          contentType: fin.firstHeader('content-type')?.value().trim(),
+        );
+      }
+      return UasReply.status(code, fin.reasonPhrase);
+    } catch (e, st) {
+      onError?.call(e, st);
+      return UasReply.status(500, 'Server Internal Error');
+    }
+  }
+
+  Future<UasReply> _bridgeReInvite(
+    Dialog localDialog,
+    SipRequest req, {
+    required bool isAtoB,
+  }) async {
+    final route = _resolvePeer(localDialog.id, isAtoB: isAtoB);
+    if (route == null) {
+      return UasReply.status(481, 'Call/Transaction Does Not Exist');
+    }
+    final body = req.bodyBytes();
+    final contentType =
+        req.firstHeader('content-type')?.value().trim();
+    try {
+      final relayed = await _sendInviteOnDialog(
+        transport: route.transport,
+        manager: route.manager,
+        dialog: route.dialog,
+        localContact: route.localContact,
+        destination: route.destination,
+        body: body,
+        contentType: contentType,
+      );
+      final fin = relayed.fin;
+      final code = fin.statusCode;
+      if (code >= 200 && code < 300) {
+        // End-to-end ACK on the peer leg (RFC 3261 §13.2.2.4).
+        try {
+          await _sendDialogAck(
+            transport: route.transport,
+            dialog: route.dialog,
+            cseq: relayed.cseq,
+            destination: route.destination,
+          );
+        } catch (e, st) {
+          onError?.call(e, st);
+        }
+        return UasReply.ok(
+          body: fin.bodyBytes(),
+          contentType: fin.firstHeader('content-type')?.value().trim(),
+        );
+      }
+      return UasReply.status(code, fin.reasonPhrase);
     } catch (e, st) {
       onError?.call(e, st);
       return UasReply.status(500, 'Server Internal Error');
@@ -374,17 +496,11 @@ final class B2bua {
     return bridge;
   }
 
-  // ---------------- BYE sender ----------------
+  // ---------------- in-dialog request senders ----------------
 
-  Future<SipResponse> _sendByeOnDialog({
-    required SipTransport transport,
-    required TransactionManager manager,
-    required Dialog dialog,
-    required NameAddr localContact,
-    required Endpoint destination,
-  }) async {
+  ViaHeader _freshVia(SipTransport transport) {
     final sentBy = transport.localEndpoint;
-    final via = ViaHeader(
+    return ViaHeader(
       protocolName: 'SIP',
       protocolVersion: '2.0',
       transport: sentBy.protocol.token,
@@ -394,10 +510,24 @@ final class B2bua {
         MapEntry('branch', '$_magicCookie${_freshToken(7)}'),
       ]),
     );
+  }
+
+  Future<SipResponse> _sendInDialogNonInvite({
+    required SipTransport transport,
+    required TransactionManager manager,
+    required Dialog dialog,
+    required NameAddr localContact,
+    required Endpoint destination,
+    required String method,
+    List<int> body = const [],
+    String? contentType,
+  }) async {
     final bytes = dialog.buildRequest(
-      method: 'BYE',
-      via: via,
+      method: method,
+      via: _freshVia(transport),
       contact: localContact,
+      body: body,
+      contentType: contentType,
     );
     final parsed = _parser.parse(bytes) as SipRequest;
     final completer = Completer<SipResponse>();
@@ -412,9 +542,7 @@ final class B2bua {
         case FinalResponseEvent(:final response):
           completer.complete(response);
         case TransactionTimeoutEvent():
-          completer.completeError(
-            StateError('BYE timed out (Timer F)'),
-          );
+          completer.completeError(StateError('$method timed out (Timer F)'));
         case TransportFailureEvent(:final error):
           completer.completeError(error);
         default:
@@ -427,6 +555,66 @@ final class B2bua {
     } finally {
       await sub.cancel();
     }
+  }
+
+  Future<({SipResponse fin, int cseq})> _sendInviteOnDialog({
+    required SipTransport transport,
+    required TransactionManager manager,
+    required Dialog dialog,
+    required NameAddr localContact,
+    required Endpoint destination,
+    List<int> body = const [],
+    String? contentType,
+  }) async {
+    final bytes = dialog.buildRequest(
+      method: 'INVITE',
+      via: _freshVia(transport),
+      contact: localContact,
+      body: body,
+      contentType: contentType,
+    );
+    final inviteCseq = dialog.localSeq;
+    final parsed = _parser.parse(bytes) as SipRequest;
+    final completer = Completer<SipResponse>();
+    final tx = manager.createInviteClient(
+      request: parsed,
+      requestBytes: Uint8List.fromList(bytes),
+      destination: destination,
+    );
+    final sub = tx.events.listen((evt) {
+      if (completer.isCompleted) return;
+      switch (evt) {
+        case FinalResponseEvent(:final response):
+          completer.complete(response);
+        case TransactionTimeoutEvent():
+          completer.completeError(StateError('re-INVITE timed out (Timer B)'));
+        case TransportFailureEvent(:final error):
+          completer.completeError(error);
+        default:
+          break;
+      }
+    });
+    try {
+      tx.start();
+      final fin = await completer.future;
+      return (fin: fin, cseq: inviteCseq);
+    } finally {
+      await sub.cancel();
+    }
+  }
+
+  Future<void> _sendDialogAck({
+    required SipTransport transport,
+    required Dialog dialog,
+    required int cseq,
+    required Endpoint destination,
+  }) async {
+    final bytes = dialog.buildRequest(
+      method: 'ACK',
+      via: _freshVia(transport),
+      cseqOverride: cseq,
+    );
+    await transport.send(bytes, destination);
   }
 
   static int _tokenCounter = 0;
@@ -449,8 +637,7 @@ final class B2bua {
     return sb.toString();
   }
 
-  static final NameAddr _defaultFrom =
-      NameAddr.parse('<sip:b2bua@localhost>');
+  static final NameAddr _defaultFrom = NameAddr.parse('<sip:b2bua@localhost>');
 }
 
 @immutable
@@ -466,4 +653,23 @@ final class _BridgedCall {
   final Dialog bDialog;
   final Endpoint aDestination;
   final Endpoint bDestination;
+}
+
+@immutable
+final class _PeerRoute {
+  const _PeerRoute({
+    required this.transport,
+    required this.manager,
+    required this.dialog,
+    required this.localContact,
+    required this.destination,
+    required this.bridge,
+  });
+
+  final SipTransport transport;
+  final TransactionManager manager;
+  final Dialog dialog;
+  final NameAddr localContact;
+  final Endpoint destination;
+  final _BridgedCall bridge;
 }

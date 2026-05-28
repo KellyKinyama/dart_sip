@@ -324,8 +324,25 @@ dart test
   both mappings. 1 new test (246 across the workspace). Out of
   scope for this slice and deferred to Phase 23: re-INVITE /
   UPDATE bridging, OPTIONS keep-alive, TCP / TLS. ✅
-- **Phase 23+** — Re-INVITE / UPDATE bridging, SIP OPTIONS
-  keep-alive (RFC 5626), TCP / TLS transport. Pending.
+- **Phase 23** — Re-INVITE / UPDATE bridging in `sip_b2bua`.
+  Both `onInDialogRequest` handlers now switch on method:
+  `BYE` reuses the Phase 21/22 termination path; `INVITE` runs
+  through a new `_sendInviteOnDialog` (managed INVITE client
+  transaction on the peer leg, body and Content-Type forwarded
+  verbatim) and on 2xx ships an end-to-end ACK via
+  `_sendDialogAck` (fresh top-Via branch, original INVITE CSeq
+  echoed); `UPDATE` runs through the shared
+  `_sendInDialogNonInvite` (which `BYE` now also uses) and
+  mirrors body / Content-Type in both directions. A small
+  `_resolvePeer(localId, isAtoB)` helper folds the symmetric
+  A↔B routing so the same `_bridge*` methods serve both
+  directions. 2 new tests (248 across the workspace). Out of
+  scope for this slice and deferred to Phase 24: target-refresh
+  from response Contact, REFER bridging, OPTIONS keep-alive,
+  TCP / TLS. ✅
+- **Phase 24+** — Response-Contact target-refresh, REFER
+  bridging, SIP OPTIONS keep-alive (RFC 5626), TCP / TLS
+  transport. Pending.
 
 Try the OPTIONS responder:
 

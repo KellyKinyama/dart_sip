@@ -64,12 +64,14 @@ class _FakeTransport implements SipTransport {
 
   void receive(String wireText, {Endpoint? from}) {
     final msg = _parser.parse(Uint8List.fromList(utf8.encode(wireText)));
-    _incoming.add(InboundSipMessage(
-      message: msg,
-      source: from ?? defaultPeer,
-      local: localEndpoint,
-      receivedAt: DateTime.now(),
-    ));
+    _incoming.add(
+      InboundSipMessage(
+        message: msg,
+        source: from ?? defaultPeer,
+        local: localEndpoint,
+        receivedAt: DateTime.now(),
+      ),
+    );
   }
 }
 
@@ -190,6 +192,32 @@ String _aLegByeFor200(
       'Content-Length: 0\r\n\r\n';
 }
 
+String _aLegInDialogFor200(
+  String method,
+  SipResponse aLeg200, {
+  required String branch,
+  required int cseq,
+  String body = '',
+  String? contentType,
+}) {
+  final from = aLeg200.firstHeader('from')!.value();
+  final to = aLeg200.firstHeader('to')!.value();
+  final callId = aLeg200.callId!;
+  final contact = aLeg200.firstHeader('contact')!.value();
+  final uri = contact.replaceAll(RegExp(r'^<|>$'), '');
+  final ct = contentType == null ? '' : 'Content-Type: $contentType\r\n';
+  final bodyBytes = utf8.encode(body);
+  return '$method $uri SIP/2.0\r\n'
+      'Via: SIP/2.0/UDP 192.0.2.10:5060;branch=$branch\r\n'
+      'Max-Forwards: 70\r\n'
+      'From: $from\r\n'
+      'To: $to\r\n'
+      'Call-ID: $callId\r\n'
+      'Contact: <sip:alice@192.0.2.10:5060>\r\n'
+      'CSeq: $cseq $method\r\n'
+      '${ct}Content-Length: ${bodyBytes.length}\r\n\r\n$body';
+}
+
 /// CANCEL the original INVITE (same Call-ID / From-tag / To-no-tag /
 /// CSeq number; CSeq method is CANCEL; same top-Via branch).
 String _aLegCancelFor(SipRequest invite) {
@@ -250,79 +278,83 @@ void main() {
       await bT.close();
     });
 
-    test('bridges A-leg INVITE to B-leg, mirrors 200 OK with SDP body',
-        () async {
-      b2bua = B2bua(
-        aTransport: aT,
-        bTransport: bT,
-        aLocalContact: _aContact,
-        bLocalContact: _bContact,
-        routeInvite: (_) async => B2buaRoute(
-          destination: _bPeerEp,
-          requestUri: SipUri.parse('sip:bob@192.0.2.20:5060'),
-          to: NameAddr.parse('<sip:bob@192.0.2.20:5060>'),
-        ),
-      );
-      await b2bua.start();
+    test(
+      'bridges A-leg INVITE to B-leg, mirrors 200 OK with SDP body',
+      () async {
+        b2bua = B2bua(
+          aTransport: aT,
+          bTransport: bT,
+          aLocalContact: _aContact,
+          bLocalContact: _bContact,
+          routeInvite: (_) async => B2buaRoute(
+            destination: _bPeerEp,
+            requestUri: SipUri.parse('sip:bob@192.0.2.20:5060'),
+            to: NameAddr.parse('<sip:bob@192.0.2.20:5060>'),
+          ),
+        );
+        await b2bua.start();
 
-      const sdp = 'v=0\r\no=alice 1 1 IN IP4 192.0.2.10\r\n';
-      aT.receive(_aLegInvite(body: sdp, contentType: 'application/sdp'));
-      await _pump();
+        const sdp = 'v=0\r\no=alice 1 1 IN IP4 192.0.2.10\r\n';
+        aT.receive(_aLegInvite(body: sdp, contentType: 'application/sdp'));
+        await _pump();
 
-      // A-leg saw the 100 Trying.
-      final aSent = aT.sent.map((m) => _parser.parse(m.bytes)).toList();
-      expect(
-        aSent.whereType<SipResponse>().any((r) => r.statusCode == 100),
-        isTrue,
-        reason: 'A-leg should receive 100 Trying',
-      );
+        // A-leg saw the 100 Trying.
+        final aSent = aT.sent.map((m) => _parser.parse(m.bytes)).toList();
+        expect(
+          aSent.whereType<SipResponse>().any((r) => r.statusCode == 100),
+          isTrue,
+          reason: 'A-leg should receive 100 Trying',
+        );
 
-      // B-leg saw a fresh INVITE.
-      expect(bT.sent, hasLength(1), reason: 'B-leg INVITE');
-      final bInvite = _parser.parse(bT.sent.single.bytes) as SipRequest;
-      expect(bInvite.method, 'INVITE');
-      expect(bInvite.requestUri, 'sip:bob@192.0.2.20:5060');
-      // Body and Content-Type mirrored.
-      expect(utf8.decode(bInvite.bodyBytes()), sdp);
-      expect(
-        bInvite.firstHeader('content-type')!.value().trim(),
-        'application/sdp',
-      );
-      // Call-ID is fresh (B2BUA mints a new one).
-      expect(bInvite.callId, isNot('a-call-1'));
+        // B-leg saw a fresh INVITE.
+        expect(bT.sent, hasLength(1), reason: 'B-leg INVITE');
+        final bInvite = _parser.parse(bT.sent.single.bytes) as SipRequest;
+        expect(bInvite.method, 'INVITE');
+        expect(bInvite.requestUri, 'sip:bob@192.0.2.20:5060');
+        // Body and Content-Type mirrored.
+        expect(utf8.decode(bInvite.bodyBytes()), sdp);
+        expect(
+          bInvite.firstHeader('content-type')!.value().trim(),
+          'application/sdp',
+        );
+        // Call-ID is fresh (B2BUA mints a new one).
+        expect(bInvite.callId, isNot('a-call-1'));
 
-      // Simulate the callee answering with 200 OK + SDP.
-      const answerSdp = 'v=0\r\no=bob 2 2 IN IP4 192.0.2.20\r\n';
-      bT.receive(_build200ForBLegInvite(
-        bInvite,
-        toTag: 'bob-tag',
-        body: answerSdp,
-        contentType: 'application/sdp',
-      ));
-      await _pump();
+        // Simulate the callee answering with 200 OK + SDP.
+        const answerSdp = 'v=0\r\no=bob 2 2 IN IP4 192.0.2.20\r\n';
+        bT.receive(
+          _build200ForBLegInvite(
+            bInvite,
+            toTag: 'bob-tag',
+            body: answerSdp,
+            contentType: 'application/sdp',
+          ),
+        );
+        await _pump();
 
-      // B-leg sent an end-to-end ACK for the 2xx.
-      final bRequests = bT.sent
-          .map((m) => _parser.parse(m.bytes))
-          .whereType<SipRequest>()
-          .toList();
-      expect(
-        bRequests.where((r) => r.method == 'ACK'),
-        isNotEmpty,
-        reason: 'B-leg should send end-to-end ACK',
-      );
+        // B-leg sent an end-to-end ACK for the 2xx.
+        final bRequests = bT.sent
+            .map((m) => _parser.parse(m.bytes))
+            .whereType<SipRequest>()
+            .toList();
+        expect(
+          bRequests.where((r) => r.method == 'ACK'),
+          isNotEmpty,
+          reason: 'B-leg should send end-to-end ACK',
+        );
 
-      // A-leg saw 200 OK with the callee's SDP.
-      final aFinal = aT.sent
-          .map((m) => _parser.parse(m.bytes))
-          .whereType<SipResponse>()
-          .firstWhere((r) => r.statusCode == 200);
-      expect(utf8.decode(aFinal.bodyBytes()), answerSdp);
-      expect(
-        aFinal.firstHeader('content-type')!.value().trim(),
-        'application/sdp',
-      );
-    });
+        // A-leg saw 200 OK with the callee's SDP.
+        final aFinal = aT.sent
+            .map((m) => _parser.parse(m.bytes))
+            .whereType<SipResponse>()
+            .firstWhere((r) => r.statusCode == 200);
+        expect(utf8.decode(aFinal.bodyBytes()), answerSdp);
+        expect(
+          aFinal.firstHeader('content-type')!.value().trim(),
+          'application/sdp',
+        );
+      },
+    );
 
     test('mirrors B-leg non-2xx final (486 Busy) onto the A-leg', () async {
       b2bua = B2bua(
@@ -342,11 +374,9 @@ void main() {
       await _pump();
 
       final bInvite = _parser.parse(bT.sent.single.bytes) as SipRequest;
-      bT.receive(_buildNonFinalForBLegInvite(
-        bInvite,
-        code: 486,
-        reason: 'Busy Here',
-      ));
+      bT.receive(
+        _buildNonFinalForBLegInvite(bInvite, code: 486, reason: 'Busy Here'),
+      );
       await _pump();
 
       final aFinals = aT.sent
@@ -440,85 +470,88 @@ void main() {
           .map((m) => _parser.parse(m.bytes))
           .whereType<SipResponse>()
           .toList();
-      expect(aNew.where((r) => r.statusCode == 200), isNotEmpty,
-          reason: 'A-leg should see 200 OK to BYE');
+      expect(
+        aNew.where((r) => r.statusCode == 200),
+        isNotEmpty,
+        reason: 'A-leg should see 200 OK to BYE',
+      );
     });
 
-    test('bridges A-leg CANCEL to B-leg before the INVITE is answered',
-        () async {
-      b2bua = B2bua(
-        aTransport: aT,
-        bTransport: bT,
-        aLocalContact: _aContact,
-        bLocalContact: _bContact,
-        routeInvite: (_) async => B2buaRoute(
-          destination: _bPeerEp,
-          requestUri: SipUri.parse('sip:bob@192.0.2.20:5060'),
-          to: NameAddr.parse('<sip:bob@192.0.2.20:5060>'),
-        ),
-      );
-      await b2bua.start();
+    test(
+      'bridges A-leg CANCEL to B-leg before the INVITE is answered',
+      () async {
+        b2bua = B2bua(
+          aTransport: aT,
+          bTransport: bT,
+          aLocalContact: _aContact,
+          bLocalContact: _bContact,
+          routeInvite: (_) async => B2buaRoute(
+            destination: _bPeerEp,
+            requestUri: SipUri.parse('sip:bob@192.0.2.20:5060'),
+            to: NameAddr.parse('<sip:bob@192.0.2.20:5060>'),
+          ),
+        );
+        await b2bua.start();
 
-      // 1. Caller INVITEs. B-leg INVITE goes out, but callee does not
-      //    answer yet.
-      final aInviteWire = _aLegInvite();
-      aT.receive(aInviteWire);
-      await _pump();
-      final aInvite = _parser.parse(
-        Uint8List.fromList(utf8.encode(aInviteWire)),
-      ) as SipRequest;
-      final bInvite = _parser.parse(bT.sent.single.bytes) as SipRequest;
-      expect(bInvite.method, 'INVITE');
+        // 1. Caller INVITEs. B-leg INVITE goes out, but callee does not
+        //    answer yet.
+        final aInviteWire = _aLegInvite();
+        aT.receive(aInviteWire);
+        await _pump();
+        final aInvite =
+            _parser.parse(Uint8List.fromList(utf8.encode(aInviteWire)))
+                as SipRequest;
+        final bInvite = _parser.parse(bT.sent.single.bytes) as SipRequest;
+        expect(bInvite.method, 'INVITE');
 
-      // 2. Caller CANCELs before the callee answers.
-      aT.receive(_aLegCancelFor(aInvite));
-      await _pump();
+        // 2. Caller CANCELs before the callee answers.
+        aT.receive(_aLegCancelFor(aInvite));
+        await _pump();
 
-      // 3. B-leg saw a CANCEL with the same Call-ID as the B-leg
-      //    INVITE.
-      final bRequests = bT.sent
-          .map((m) => _parser.parse(m.bytes))
-          .whereType<SipRequest>()
-          .toList();
-      final bCancels = bRequests.where((r) => r.method == 'CANCEL').toList();
-      expect(bCancels, hasLength(1));
-      expect(bCancels.single.callId, bInvite.callId);
+        // 3. B-leg saw a CANCEL with the same Call-ID as the B-leg
+        //    INVITE.
+        final bRequests = bT.sent
+            .map((m) => _parser.parse(m.bytes))
+            .whereType<SipRequest>()
+            .toList();
+        final bCancels = bRequests.where((r) => r.method == 'CANCEL').toList();
+        expect(bCancels, hasLength(1));
+        expect(bCancels.single.callId, bInvite.callId);
 
-      // 4. Callee answers the CANCEL (200 OK) and 487s the INVITE.
-      bT.receive(_build200ForBLegRequest(bCancels.single));
-      bT.receive(_buildNonFinalForBLegInvite(
-        bInvite,
-        code: 487,
-        reason: 'Request Terminated',
-      ));
-      await _pump();
+        // 4. Callee answers the CANCEL (200 OK) and 487s the INVITE.
+        bT.receive(_build200ForBLegRequest(bCancels.single));
+        bT.receive(
+          _buildNonFinalForBLegInvite(
+            bInvite,
+            code: 487,
+            reason: 'Request Terminated',
+          ),
+        );
+        await _pump();
 
-      // 5. A-leg saw a 200 OK to its CANCEL and a 487 to its INVITE.
-      final aResponses = aT.sent
-          .map((m) => _parser.parse(m.bytes))
-          .whereType<SipResponse>()
-          .toList();
-      // 200 to CANCEL: matches the CSeq method = CANCEL.
-      expect(
-        aResponses.where(
-          (r) =>
-              r.statusCode == 200 &&
-              r.parseCSeq().method == 'CANCEL',
-        ),
-        hasLength(1),
-        reason: 'A-leg should see 200 OK to CANCEL',
-      );
-      // 487 to INVITE: CSeq method = INVITE.
-      expect(
-        aResponses.where(
-          (r) =>
-              r.statusCode == 487 &&
-              r.parseCSeq().method == 'INVITE',
-        ),
-        hasLength(1),
-        reason: 'A-leg INVITE should be answered 487 Request Terminated',
-      );
-    });
+        // 5. A-leg saw a 200 OK to its CANCEL and a 487 to its INVITE.
+        final aResponses = aT.sent
+            .map((m) => _parser.parse(m.bytes))
+            .whereType<SipResponse>()
+            .toList();
+        // 200 to CANCEL: matches the CSeq method = CANCEL.
+        expect(
+          aResponses.where(
+            (r) => r.statusCode == 200 && r.parseCSeq().method == 'CANCEL',
+          ),
+          hasLength(1),
+          reason: 'A-leg should see 200 OK to CANCEL',
+        );
+        // 487 to INVITE: CSeq method = INVITE.
+        expect(
+          aResponses.where(
+            (r) => r.statusCode == 487 && r.parseCSeq().method == 'INVITE',
+          ),
+          hasLength(1),
+          reason: 'A-leg INVITE should be answered 487 Request Terminated',
+        );
+      },
+    );
 
     test('bridges B-leg BYE to A-leg when callee hangs up first', () async {
       b2bua = B2bua(
@@ -554,9 +587,9 @@ void main() {
           .skip(aSentBefore)
           .map((m) => _parser.parse(m.bytes))
           .toList();
-      final aBye = aNew
-          .whereType<SipRequest>()
-          .firstWhere((r) => r.method == 'BYE');
+      final aBye = aNew.whereType<SipRequest>().firstWhere(
+        (r) => r.method == 'BYE',
+      );
       // Rides the A-leg dialog: same Call-ID as the original A-leg
       // INVITE.
       expect(aBye.callId, 'a-call-1');
@@ -572,14 +605,163 @@ void main() {
           .whereType<SipResponse>()
           .toList();
       expect(
-        bNew.where(
-          (r) =>
-              r.statusCode == 200 &&
-              r.parseCSeq().method == 'BYE',
-        ),
+        bNew.where((r) => r.statusCode == 200 && r.parseCSeq().method == 'BYE'),
         isNotEmpty,
         reason: 'B-leg should see 200 OK to its BYE',
       );
+    });
+
+    test('bridges A-leg re-INVITE (hold) to B-leg with ACK', () async {
+      b2bua = B2bua(
+        aTransport: aT,
+        bTransport: bT,
+        aLocalContact: _aContact,
+        bLocalContact: _bContact,
+        routeInvite: (_) async => B2buaRoute(
+          destination: _bPeerEp,
+          requestUri: SipUri.parse('sip:bob@192.0.2.20:5060'),
+          to: NameAddr.parse('<sip:bob@192.0.2.20:5060>'),
+        ),
+      );
+      await b2bua.start();
+
+      aT.receive(_aLegInvite());
+      await _pump();
+      final bInvite = _parser.parse(bT.sent.single.bytes) as SipRequest;
+      bT.receive(_build200ForBLegInvite(bInvite, toTag: 'bob-tag'));
+      await _pump();
+      final aLeg200 = aT.sent
+          .map((m) => _parser.parse(m.bytes))
+          .whereType<SipResponse>()
+          .firstWhere((r) => r.statusCode == 200);
+
+      final bSentBefore = bT.sent.length;
+      final aSentBefore = aT.sent.length;
+
+      const holdSdp = 'v=0\r\no=alice 3 3 IN IP4 192.0.2.10\r\na=sendonly\r\n';
+      aT.receive(_aLegInDialogFor200(
+        'INVITE',
+        aLeg200,
+        branch: 'z9hG4bK-a-reinv-1',
+        cseq: 2,
+        body: holdSdp,
+        contentType: 'application/sdp',
+      ));
+      await _pump();
+
+      final bNewReqs = bT.sent
+          .skip(bSentBefore)
+          .map((m) => _parser.parse(m.bytes))
+          .whereType<SipRequest>()
+          .toList();
+      final bReInvite = bNewReqs.firstWhere((r) => r.method == 'INVITE');
+      expect(bReInvite.callId, bInvite.callId,
+          reason: 'rides the established B-leg dialog');
+      expect(utf8.decode(bReInvite.bodyBytes()), holdSdp);
+
+      const heldAnswer =
+          'v=0\r\no=bob 4 4 IN IP4 192.0.2.20\r\na=recvonly\r\n';
+      bT.receive(_build200ForBLegInvite(
+        bReInvite,
+        toTag: 'bob-tag',
+        body: heldAnswer,
+        contentType: 'application/sdp',
+      ));
+      await _pump();
+
+      final bAfter = bT.sent
+          .skip(bSentBefore)
+          .map((m) => _parser.parse(m.bytes))
+          .whereType<SipRequest>()
+          .toList();
+      expect(
+        bAfter.where((r) => r.method == 'ACK'),
+        isNotEmpty,
+        reason: 'B-leg re-INVITE 2xx needs end-to-end ACK',
+      );
+
+      final aReInvite200 = aT.sent
+          .skip(aSentBefore)
+          .map((m) => _parser.parse(m.bytes))
+          .whereType<SipResponse>()
+          .firstWhere(
+            (r) =>
+                r.statusCode == 200 && r.parseCSeq().method == 'INVITE',
+          );
+      expect(utf8.decode(aReInvite200.bodyBytes()), heldAnswer);
+    });
+
+    test('bridges A-leg UPDATE to B-leg with body mirroring', () async {
+      b2bua = B2bua(
+        aTransport: aT,
+        bTransport: bT,
+        aLocalContact: _aContact,
+        bLocalContact: _bContact,
+        routeInvite: (_) async => B2buaRoute(
+          destination: _bPeerEp,
+          requestUri: SipUri.parse('sip:bob@192.0.2.20:5060'),
+          to: NameAddr.parse('<sip:bob@192.0.2.20:5060>'),
+        ),
+      );
+      await b2bua.start();
+
+      aT.receive(_aLegInvite());
+      await _pump();
+      final bInvite = _parser.parse(bT.sent.single.bytes) as SipRequest;
+      bT.receive(_build200ForBLegInvite(bInvite, toTag: 'bob-tag'));
+      await _pump();
+      final aLeg200 = aT.sent
+          .map((m) => _parser.parse(m.bytes))
+          .whereType<SipResponse>()
+          .firstWhere((r) => r.statusCode == 200);
+
+      final bSentBefore = bT.sent.length;
+      final aSentBefore = aT.sent.length;
+
+      const offer = 'v=0\r\no=alice 5 5 IN IP4 192.0.2.10\r\n';
+      aT.receive(_aLegInDialogFor200(
+        'UPDATE',
+        aLeg200,
+        branch: 'z9hG4bK-a-upd-1',
+        cseq: 2,
+        body: offer,
+        contentType: 'application/sdp',
+      ));
+      await _pump();
+
+      final bUpdate = bT.sent
+          .skip(bSentBefore)
+          .map((m) => _parser.parse(m.bytes))
+          .whereType<SipRequest>()
+          .firstWhere((r) => r.method == 'UPDATE');
+      expect(utf8.decode(bUpdate.bodyBytes()), offer);
+
+      const answer = 'v=0\r\no=bob 6 6 IN IP4 192.0.2.20\r\n';
+      final viaLines = StringBuffer();
+      for (final h in bUpdate.headersOf('via')) {
+        viaLines.write('Via: ${h.value()}\r\n');
+      }
+      bT.receive(
+        'SIP/2.0 200 OK\r\n'
+        '$viaLines'
+        'From: ${bUpdate.firstHeader('from')!.value()}\r\n'
+        'To: ${bUpdate.firstHeader('to')!.value()};tag=bob-tag\r\n'
+        'Call-ID: ${bUpdate.callId}\r\n'
+        'CSeq: ${bUpdate.firstHeader('cseq')!.value()}\r\n'
+        'Content-Type: application/sdp\r\n'
+        'Content-Length: ${utf8.encode(answer).length}\r\n\r\n$answer',
+      );
+      await _pump();
+
+      final aUpdate200 = aT.sent
+          .skip(aSentBefore)
+          .map((m) => _parser.parse(m.bytes))
+          .whereType<SipResponse>()
+          .firstWhere(
+            (r) =>
+                r.statusCode == 200 && r.parseCSeq().method == 'UPDATE',
+          );
+      expect(utf8.decode(aUpdate200.bodyBytes()), answer);
     });
   });
 }
