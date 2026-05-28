@@ -19,7 +19,9 @@ final class UasInviteContext {
   UasInviteContext.internal({
     required this.dialog,
     required Future<void> Function(UasReply) sendProvisional,
-  }) : _send = sendProvisional;
+    Future<void> Function(UasReply)? sendReliable,
+  })  : _send = sendProvisional,
+        _sendReliable = sendReliable;
 
   /// The early [Dialog] the runner constructed for this INVITE.
   /// Mutations (target refresh, etc.) are visible to subsequent
@@ -27,6 +29,7 @@ final class UasInviteContext {
   final Dialog dialog;
 
   final Future<void> Function(UasReply) _send;
+  final Future<void> Function(UasReply)? _sendReliable;
 
   /// Send a provisional (1xx) response now.
   Future<void> sendProvisional(UasReply reply) async {
@@ -38,6 +41,34 @@ final class UasInviteContext {
       );
     }
     await _send(reply);
+  }
+
+  /// Send a reliable provisional (RFC 3262). The returned future
+  /// completes when the corresponding PRACK arrives, or fails with
+  /// [TimeoutException] after `64 * T1` if the UAC never PRACKs.
+  ///
+  /// The runner stamps `Require: 100rel` and a fresh `RSeq`
+  /// automatically. Retransmission of the 1xx (T1 / 2T1 / … / T2)
+  /// is driven by the runner and stops on PRACK or timeout.
+  ///
+  /// Throws [StateError] when called against a runner that does
+  /// not support reliable provisionals (e.g. the plain
+  /// `UasRunner`).
+  Future<void> sendReliableProvisional(UasReply reply) async {
+    if (reply is! UasStatusReply || !reply.isProvisional) {
+      throw ArgumentError.value(
+        reply,
+        'reply',
+        'sendReliableProvisional accepts only 1xx UasStatusReply',
+      );
+    }
+    final fn = _sendReliable;
+    if (fn == null) {
+      throw StateError(
+        'reliable provisional responses are not supported by this runner',
+      );
+    }
+    await fn(reply);
   }
 }
 

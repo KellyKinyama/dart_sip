@@ -44,7 +44,10 @@ final class TransactionalUasRunner {
     this.onError,
     String Function()? localTagGenerator,
     Random? random,
-  })  : _localTagGenerator = localTagGenerator ??
+  })  : _scheduler = scheduler,
+        _timers = timers,
+        _rng = random ?? Random.secure(),
+        _localTagGenerator = localTagGenerator ??
             _defaultTagGenerator(random ?? Random.secure()),
         manager = transactionManager ??
             TransactionManager(
@@ -71,6 +74,9 @@ final class TransactionalUasRunner {
   final UasNonDialogHandler? onNonDialogRequest;
   final void Function(Object, StackTrace)? onError;
 
+  final Scheduler _scheduler;
+  final SipTimers _timers;
+  final Random _rng;
   final String Function() _localTagGenerator;
 
   StreamSubscription<InboundSipMessage>? _sub;
@@ -87,6 +93,12 @@ final class TransactionalUasRunner {
   // onAck on the rare case the user wants ACK notifications for
   // non-2xx finals too).
   final Map<TransactionKey, Dialog> _txDialogs = {};
+
+  // RFC 3262 reliable-provisional state, keyed by the early
+  // dialog's id. Created lazily the first time the user calls
+  // sendReliableProvisional, cleared after the INVITE handler
+  // returns (success or failure).
+  final Map<DialogId, _EarlyReliable> _reliableByDialog = {};
 
   Future<void> start() async {
     if (_started) throw StateError('TransactionalUasRunner already started');
@@ -162,7 +174,11 @@ final class TransactionalUasRunner {
         localTag: toTag,
         remoteTag: fromTag,
       );
-      final dialog = dialogStore.get(id);
+      // PRACK on an early dialog (RFC 3262): the dialog is not yet
+      // in dialogStore but is tracked in _reliableByDialog. Look
+      // there before falling back to the persistent store.
+      final dialog =
+          dialogStore.get(id) ?? _reliableByDialog[id]?.dialog;
       if (dialog == null) {
         if (req.method == 'ACK') return;
         await _replyOutOfDialog(
@@ -206,6 +222,11 @@ final class TransactionalUasRunner {
       // End-to-end ACK to a 2xx (no server tx exists for it).
       if (dialog.state == DialogState.early) dialog.confirm();
       await onAck?.call(dialog, inbound);
+      return;
+    }
+
+    if (method == 'PRACK') {
+      await _handlePrack(inbound, req, dialog);
       return;
     }
 
@@ -275,18 +296,24 @@ final class TransactionalUasRunner {
       dialog: dialog,
       sendProvisional: (reply) =>
           _replyViaServerTx(inbound, reply, dialog: dialog),
+      sendReliable: (reply) =>
+          _sendReliableProvisional(inbound, req, dialog, reply),
     );
-    final reply = await handler(inbound, ctx);
-    if (reply is UasStatusReply && reply.isProvisional) {
-      throw StateError(
-        'INVITE handler must return a final response, not a provisional',
-      );
-    }
-    await _replyViaServerTx(inbound, reply, dialog: dialog);
+    try {
+      final reply = await handler(inbound, ctx);
+      if (reply is UasStatusReply && reply.isProvisional) {
+        throw StateError(
+          'INVITE handler must return a final response, not a provisional',
+        );
+      }
+      await _replyViaServerTx(inbound, reply, dialog: dialog);
 
-    if (reply is UasStatusReply && reply.isSuccess) {
-      dialog.confirm();
-      dialogStore.put(dialog);
+      if (reply is UasStatusReply && reply.isSuccess) {
+        dialog.confirm();
+        dialogStore.put(dialog);
+      }
+    } finally {
+      _cancelReliableState(dialog.id);
     }
   }
 
@@ -377,6 +404,200 @@ final class TransactionalUasRunner {
     if (reply.code == 100) return null;
     return dialog?.localTag;
   }
+
+  // ---------------- RFC 3262 reliable provisionals ----------------
+
+  Future<void> _sendReliableProvisional(
+    InboundSipMessage inbound,
+    SipRequest invite,
+    Dialog dialog,
+    UasReply reply,
+  ) async {
+    if (reply is! UasStatusReply || !reply.isProvisional) {
+      throw ArgumentError.value(
+        reply,
+        'reply',
+        'sendReliableProvisional accepts only 1xx UasStatusReply',
+      );
+    }
+    final inviteCseq = invite.parseCSeq().sequence;
+    final state = _reliableByDialog.putIfAbsent(
+      dialog.id,
+      () => _EarlyReliable(
+        dialog: dialog,
+        inviteCseq: inviteCseq,
+        // RFC 3262 §3: initial RSeq is a 31-bit positive integer.
+        nextRseq: 1 + _rng.nextInt(0x7fffffff - 1),
+      ),
+    );
+    final rseq = state.nextRseq++;
+
+    final stamped = _stampReliableHeaders(reply, rseq);
+    final bytes = UasRunner.buildResponse(
+      request: invite,
+      reply: stamped,
+      localTag: dialog.localTag,
+      defaultContact: localContact,
+    );
+
+    // Drive the INVITE server FSM with the initial provisional so
+    // it advances out of Trying into Proceeding. Subsequent
+    // retransmissions bypass the FSM and go straight to transport
+    // (the FSM does not natively retransmit provisionals).
+    final tx = _ensureServerTx(inbound, invite);
+    if (tx != null) {
+      final parsed = _parser.parse(bytes) as SipResponse;
+      tx.sendResponse(parsed, bytes);
+    } else {
+      await transport.send(bytes, inbound.source);
+    }
+
+    final pending = _ReliablePending(
+      bytes: bytes,
+      dest: inbound.source,
+    );
+    state.pending[rseq] = pending;
+    _armRetransmit(state, rseq, pending, _timers.t1);
+    pending.timeoutTask = _scheduler.schedule(_timers.sixtyFourT1, () {
+      if (state.pending[rseq] != pending) return;
+      pending.task?.cancel();
+      state.pending.remove(rseq);
+      if (!pending.acked.isCompleted) {
+        pending.acked.completeError(
+          TimeoutException(
+            'no PRACK for RSeq=$rseq within 64*T1',
+            _timers.sixtyFourT1,
+          ),
+        );
+      }
+    });
+
+    try {
+      await pending.acked.future;
+    } finally {
+      pending.task?.cancel();
+      pending.timeoutTask?.cancel();
+      state.pending.remove(rseq);
+    }
+  }
+
+  UasStatusReply _stampReliableHeaders(UasStatusReply reply, int rseq) {
+    final extra = <MapEntry<String, String>>[
+      ...reply.extraHeaders.where(
+        (h) =>
+            h.key.toLowerCase() != 'require' &&
+            h.key.toLowerCase() != 'rseq',
+      ),
+      const MapEntry('Require', '100rel'),
+      MapEntry('RSeq', '$rseq'),
+    ];
+    return UasStatusReply(
+      reply.code,
+      reply.reason,
+      body: reply.body,
+      contentType: reply.contentType,
+      contact: reply.contact,
+      extraHeaders: extra,
+    );
+  }
+
+  void _armRetransmit(
+    _EarlyReliable state,
+    int rseq,
+    _ReliablePending pending,
+    Duration delay,
+  ) {
+    pending.task = _scheduler.schedule(delay, () {
+      // Already PRACKed, timed out, or torn down.
+      if (state.pending[rseq] != pending) return;
+      transport
+          .send(pending.bytes, pending.dest)
+          .catchError((Object e, StackTrace st) {
+        onError?.call(e, st);
+      });
+      var next = delay * 2;
+      if (next > _timers.t2) next = _timers.t2;
+      _armRetransmit(state, rseq, pending, next);
+    });
+  }
+
+  Future<void> _handlePrack(
+    InboundSipMessage inbound,
+    SipRequest req,
+    Dialog dialog,
+  ) async {
+    final rackRaw = req.firstHeader('rack')?.value().trim();
+    final parts = rackRaw?.split(RegExp(r'\s+'));
+    if (parts == null || parts.length < 3) {
+      await _replyViaServerTx(
+        inbound,
+        UasReply.status(400, 'Bad Request'),
+        dialog: dialog,
+      );
+      return;
+    }
+    final rseq = int.tryParse(parts[0]);
+    final state = _reliableByDialog[dialog.id];
+    final pending = (rseq == null) ? null : state?.pending[rseq];
+    if (pending == null) {
+      await _replyViaServerTx(
+        inbound,
+        UasReply.status(481, 'Call/Transaction Does Not Exist'),
+        dialog: dialog,
+      );
+      return;
+    }
+    pending.task?.cancel();
+    pending.timeoutTask?.cancel();
+    if (!pending.acked.isCompleted) pending.acked.complete();
+    state!.pending.remove(rseq);
+    await _replyViaServerTx(
+      inbound,
+      UasReply.status(200, 'OK'),
+      dialog: dialog,
+    );
+  }
+
+  void _cancelReliableState(DialogId id) {
+    final state = _reliableByDialog.remove(id);
+    if (state == null) return;
+    for (final p in state.pending.values) {
+      p.task?.cancel();
+      p.timeoutTask?.cancel();
+      if (!p.acked.isCompleted) {
+        p.acked.completeError(
+          StateError('INVITE transaction ended before PRACK arrived'),
+        );
+      }
+    }
+    state.pending.clear();
+  }
+}
+
+final class _EarlyReliable {
+  _EarlyReliable({
+    required this.dialog,
+    required this.inviteCseq,
+    required this.nextRseq,
+  });
+
+  final Dialog dialog;
+  final int inviteCseq;
+  int nextRseq;
+  final Map<int, _ReliablePending> pending = {};
+}
+
+final class _ReliablePending {
+  _ReliablePending({
+    required this.bytes,
+    required this.dest,
+  });
+
+  final Uint8List bytes;
+  final Endpoint dest;
+  final Completer<void> acked = Completer<void>();
+  ScheduledTask? task;
+  ScheduledTask? timeoutTask;
 }
 
 String Function() _defaultTagGenerator(Random rng) {

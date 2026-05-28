@@ -390,9 +390,21 @@ dart test
   are deduped per dialog. UAS-side reliable provisional
   sending (RSeq generation + retransmit-until-PRACK) remains
   out of scope. 3 new tests (259 across the workspace). ✅
-- **Phase 29+** — UAS-side reliable provisionals, outbound
-  flow recovery on keep-alive death, REGISTER persistence,
-  TLS-side B2BUA bridging. Pending.
+- **Phase 29** — UAS-side reliable provisionals in
+  `TransactionalUasRunner` (RFC 3262 §3 / §7). New
+  `UasInviteContext.sendReliableProvisional(reply)`: the
+  runner stamps `Require: 100rel` + a fresh per-dialog
+  `RSeq`, drives the INVITE server FSM with the initial 1xx,
+  schedules T1/2T1/…/T2 retransmits, and resolves the
+  returned future when a matching PRACK arrives (200 OK to
+  the PRACK is sent automatically). Unmatched PRACKs receive
+  `481`; if no PRACK arrives within `64*T1`, the future
+  fails with `TimeoutException` so the handler can clean up
+  and return a final response. 4 new tests (263 across the
+  workspace). ✅
+- **Phase 30+** — Outbound flow recovery on keep-alive
+  death, REGISTER persistence, TLS-side B2BUA bridging.
+  Pending.
 
 Try the OPTIONS responder:
 

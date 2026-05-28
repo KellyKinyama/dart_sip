@@ -377,4 +377,212 @@ void main() {
       await t.close();
     });
   });
+
+  group('TransactionalUasRunner — reliable provisionals (RFC 3262)', () {
+    String prack({
+      required String callId,
+      required String toTag,
+      required int rseq,
+      required int inviteCseq,
+      String branch = 'z9hG4bK-prack-1',
+      int cseq = 2,
+    }) =>
+        'PRACK sip:uas@127.0.0.1:5060;transport=udp SIP/2.0\r\n'
+        'Via: SIP/2.0/UDP 192.0.2.10:5060;branch=$branch\r\n'
+        'Max-Forwards: 70\r\n'
+        'From: "Alice" <sip:alice@atlanta.example>;tag=alice\r\n'
+        'To: "Bob" <sip:bob@127.0.0.1:5060>;tag=$toTag\r\n'
+        'Call-ID: $callId\r\n'
+        'CSeq: $cseq PRACK\r\n'
+        'RAck: $rseq $inviteCseq INVITE\r\n'
+        'Content-Length: 0\r\n\r\n';
+
+    test('reliable 1xx is sent with Require/RSeq; PRACK completes future',
+        () async {
+      final t = _FakeTransport();
+      final sched = FakeScheduler();
+      final store = InMemoryDialogStore();
+      var ackedOk = false;
+      final r = _make(
+        t,
+        store: store,
+        sched: sched,
+        onInvite: (inbound, ctx) async {
+          await ctx.sendReliableProvisional(UasReply.ringing());
+          ackedOk = true;
+          return UasReply.ok(contact: _localContact);
+        },
+      );
+      await r.start();
+      t.receive(_invite());
+      await Future<void>.delayed(Duration.zero);
+      await Future<void>.delayed(Duration.zero);
+
+      // The reliable 1xx should have been sent.
+      final ringing = t.sent
+          .map((s) => _parseResp(s.bytes))
+          .firstWhere((m) => m.statusCode == 180);
+      expect(ringing.firstHeader('require')?.value(), '100rel');
+      final rseq = int.parse(ringing.firstHeader('rseq')!.value().trim());
+      expect(rseq, greaterThan(0));
+      expect(ackedOk, isFalse);
+
+      // PRACK the reliable 1xx.
+      t.receive(prack(
+        callId: 'call-1',
+        toTag: 'uas-tag',
+        rseq: rseq,
+        inviteCseq: 1,
+      ));
+      await Future<void>.delayed(Duration.zero);
+      await Future<void>.delayed(Duration.zero);
+
+      // PRACK ACK'd with 200 and INVITE handler completed with 200.
+      final prackOk = t.sent
+          .map((s) => _parseResp(s.bytes))
+          .firstWhere((m) =>
+              m.statusCode == 200 && m.parseCSeq().method == 'PRACK');
+      expect(prackOk.statusCode, 200);
+      final inviteOk = t.sent
+          .map((s) => _parseResp(s.bytes))
+          .firstWhere((m) =>
+              m.statusCode == 200 && m.parseCSeq().method == 'INVITE');
+      expect(inviteOk.statusCode, 200);
+      expect(ackedOk, isTrue);
+
+      sched.drain();
+      await r.stop();
+      await t.close();
+    });
+
+    test('reliable 1xx retransmits on T1 backoff until PRACK', () async {
+      final t = _FakeTransport();
+      final sched = FakeScheduler();
+      final store = InMemoryDialogStore();
+      final r = _make(
+        t,
+        store: store,
+        sched: sched,
+        onInvite: (inbound, ctx) async {
+          await ctx.sendReliableProvisional(UasReply.ringing());
+          return UasReply.ok(contact: _localContact);
+        },
+      );
+      await r.start();
+      t.receive(_invite());
+      await Future<void>.delayed(Duration.zero);
+      await Future<void>.delayed(Duration.zero);
+
+      int countRinging() => t.sent
+          .where((s) => _parseResp(s.bytes).statusCode == 180)
+          .length;
+      expect(countRinging(), 1);
+
+      // T1 → first retransmit.
+      sched.advance(_testTimers.t1);
+      await Future<void>.delayed(Duration.zero);
+      expect(countRinging(), 2);
+      // 2*T1 → second retransmit.
+      sched.advance(_testTimers.t1 * 2);
+      await Future<void>.delayed(Duration.zero);
+      expect(countRinging(), 3);
+
+      // PRACK halts retransmits.
+      final ringing = _parseResp(
+        t.sent.firstWhere((s) => _parseResp(s.bytes).statusCode == 180).bytes,
+      );
+      final rseq = int.parse(ringing.firstHeader('rseq')!.value().trim());
+      t.receive(prack(
+        callId: 'call-1',
+        toTag: 'uas-tag',
+        rseq: rseq,
+        inviteCseq: 1,
+      ));
+      await Future<void>.delayed(Duration.zero);
+      await Future<void>.delayed(Duration.zero);
+
+      final before = countRinging();
+      sched.advance(_testTimers.t1 * 8);
+      await Future<void>.delayed(Duration.zero);
+      expect(countRinging(), before);
+
+      sched.drain();
+      await r.stop();
+      await t.close();
+    });
+
+    test('no PRACK within 64*T1 → handler awaits a TimeoutException',
+        () async {
+      final t = _FakeTransport();
+      final sched = FakeScheduler();
+      final store = InMemoryDialogStore();
+      Object? caught;
+      final r = _make(
+        t,
+        store: store,
+        sched: sched,
+        onInvite: (inbound, ctx) async {
+          try {
+            await ctx.sendReliableProvisional(UasReply.ringing());
+          } catch (e) {
+            caught = e;
+          }
+          return UasReply.status(504, 'Server Time-out');
+        },
+      );
+      await r.start();
+      t.receive(_invite());
+      await Future<void>.delayed(Duration.zero);
+      await Future<void>.delayed(Duration.zero);
+
+      sched.advance(_testTimers.sixtyFourT1 + const Duration(milliseconds: 1));
+      // Let microtasks settle so the handler completes its catch.
+      for (var i = 0; i < 8; i++) {
+        await Future<void>.delayed(Duration.zero);
+      }
+      expect(caught, isA<TimeoutException>());
+
+      sched.drain();
+      await r.stop();
+      await t.close();
+    });
+
+    test('PRACK with unknown RAck → 481', () async {
+      final t = _FakeTransport();
+      final sched = FakeScheduler();
+      final store = InMemoryDialogStore();
+      final r = _make(
+        t,
+        store: store,
+        sched: sched,
+        onInvite: (inbound, ctx) async {
+          await ctx.sendReliableProvisional(UasReply.ringing());
+          return UasReply.ok(contact: _localContact);
+        },
+      );
+      await r.start();
+      t.receive(_invite());
+      await Future<void>.delayed(Duration.zero);
+      await Future<void>.delayed(Duration.zero);
+
+      // PRACK with a bogus RSeq.
+      t.receive(prack(
+        callId: 'call-1',
+        toTag: 'uas-tag',
+        rseq: 999999,
+        inviteCseq: 1,
+      ));
+      await Future<void>.delayed(Duration.zero);
+      await Future<void>.delayed(Duration.zero);
+
+      final prackResp = t.sent
+          .map((s) => _parseResp(s.bytes))
+          .firstWhere((m) => m.parseCSeq().method == 'PRACK');
+      expect(prackResp.statusCode, 481);
+
+      sched.drain();
+      await r.stop();
+      await t.close();
+    });
+  });
 }
