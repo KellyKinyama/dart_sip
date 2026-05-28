@@ -7,6 +7,7 @@
 library;
 
 export 'src/binding.dart';
+export 'src/json_file_location_service.dart';
 export 'src/location_service.dart';
 export 'src/registrar.dart';
 export 'src/registrar_runner.dart';

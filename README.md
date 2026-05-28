@@ -411,7 +411,18 @@ dart test
   bridging, stream framing, and the dialog plumbing all
   hold together over a connection-oriented transport.
   1 new test (264 across the workspace). ✅
-- **Phase 31+** — Outbound flow recovery on keep-alive
+- **Phase 31** — REGISTER persistence: a new
+  `JsonFileLocationService` reference implementation of
+  `LocationService` in `sip_registrar`. Loads from a JSON
+  file on `open()`, persists every mutation atomically via
+  `<path>.tmp` + rename so a crash mid-write cannot leave
+  the on-disk store half written, and starts empty when the
+  backing file is missing. Mutations are serialized via a
+  small async mutex. Suitable as a single-process
+  persistent backend; multi-process / clustered backends
+  remain out of scope. 6 new tests (270 across the
+  workspace). ✅
+- **Phase 32+** — Outbound flow recovery on keep-alive
   death, REGISTER persistence, TLS-side B2BUA bridging.
   Pending.
 
