@@ -466,8 +466,28 @@ dart test
   `WsSipTransport`, closing the per-transport B2BUA
   integration matrix for the connection-oriented protocols.
   1 new test (279 across the workspace). ✅
-- **Phase 37+** — Digest auth on the registrar example,
-  UAS-side `ManagedKeepAliveFlow` symmetry. Pending.
+- **Phase 37** — WSS loopback B2BUA integration test:
+  same end-to-end INVITE / 200 / ACK / BYE / 200 shape as
+  Phases 30 / 33 / 36 but over `WssSipTransport` with the
+  self-signed cert fixture; closes the connection-oriented
+  B2BUA transport matrix. 1 new test (280 across the
+  workspace). ✅
+- **Phase 38** — Digest auth wired into the registrar
+  example: `DigestChallenger` plugged into the example
+  server (realm = served domain, optional `USERS_FILE` env
+  var with `user:password` lines). New integration tests
+  drive an unauth REGISTER → 401-with-nonce → re-REGISTER
+  with `DigestResponder`-computed `Authorization` → 200 (+
+  binding stored), plus a wrong-password REGISTER → 401
+  with no binding written. 2 new tests (282 across the
+  workspace). ✅
+- **Phase 39** — UDP loopback B2BUA integration test:
+  same end-to-end shape over real `UdpSipTransport`s,
+  closing the full transport matrix (UDP / TCP / TLS / WS /
+  WSS). 1 new test (283 across the workspace). ✅
+- **Phase 40+** — UAS-side `ManagedKeepAliveFlow` symmetry,
+  registrar example wiring `JsonFileLocationService` +
+  digest behind a single composed runner. Pending.
 
 Try the OPTIONS responder:
 
