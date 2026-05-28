@@ -222,8 +222,16 @@ dart test
   in this response context is merged into the forwarded final.
   Non-401/407 responses contribute nothing. 2 new tests
   (222 across the workspace). ✅
-- **Phase 15+** — B2BUA glue, 3xx redirect recursion / serial
-  forking, hardening. Pending.
+- **Phase 15** — `sip_proxy` serial forking. New `ForkingMode` enum
+  (`parallel` / `serial`) on `StatefulProxy`. In `serial` mode, the
+  fork resolver's targets are tried one at a time: the next branch
+  is launched only after the current one finalises with a non-2xx
+  / non-6xx response. 2xx and 6xx still commit immediately and
+  drop the rest of the queue; upstream CANCEL also drops the queue
+  and cancels the current branch. 3 new tests (225 across the
+  workspace). ✅
+- **Phase 16+** — B2BUA glue, 3xx redirect recursion, hardening.
+  Pending.
 
 Try the OPTIONS responder:
 

@@ -39,11 +39,13 @@ void main() {
     StatefulProxy forkingProxy({
       required List<Endpoint> targets,
       Duration timerC = const Duration(minutes: 3),
+      ForkingMode mode = ForkingMode.parallel,
     }) =>
         StatefulProxy(
           localEndpoint: proxyEp,
           transactionManager: manager,
           resolveTargets: (uri) async => targets,
+          forkingMode: mode,
           timerC: timerC,
         );
 
@@ -316,6 +318,122 @@ void main() {
       expect(proxy407.single, contains('realm="edge"'));
       expect(www.any((v) => v.contains('poison')), isFalse,
           reason: 'non-401/407 responses must not contribute');
+    });
+
+    test('serial: advances through the queue on each failure until 2xx',
+        () async {
+      final proxy = forkingProxy(
+        targets: [uasA, uasB, uasC],
+        mode: ForkingMode.serial,
+      );
+      await proxy.handleInbound(
+        inbound(_invite(branch: 'z9hG4bK-uac-serial-1'), uacEp),
+      );
+      // Only branch A should be in flight.
+      expect(sent.where((s) => !_isResponse(s.bytes)), hasLength(1));
+      expect(sent.single.destination, uasA);
+      final fwdA = parser.parse(sent.single.bytes) as SipRequest;
+      sent.clear();
+
+      await proxy.handleInbound(
+        inbound(_response(fwdA, 404, 'Not Found', toTag: 'a'), uasA),
+      );
+      expect(
+        sent.where((s) => s.destination == uacEp && _isResponse(s.bytes)),
+        isEmpty,
+        reason: 'serial advance must not forward intermediate failures',
+      );
+      final invToB =
+          sent.where((s) => s.destination == uasB && !_isResponse(s.bytes));
+      expect(invToB, hasLength(1));
+      final fwdB = parser.parse(invToB.single.bytes) as SipRequest;
+      sent.clear();
+
+      await proxy.handleInbound(
+        inbound(_response(fwdB, 500, 'Server Error', toTag: 'b'), uasB),
+      );
+      final invToC =
+          sent.where((s) => s.destination == uasC && !_isResponse(s.bytes));
+      expect(invToC, hasLength(1));
+      final fwdC = parser.parse(invToC.single.bytes) as SipRequest;
+      sent.clear();
+
+      await proxy.handleInbound(
+        inbound(_response(fwdC, 200, 'OK', toTag: 'c'), uasC),
+      );
+      final relayed = sent
+          .where((s) => s.destination == uacEp && _isResponse(s.bytes))
+          .toList();
+      expect(relayed, hasLength(1));
+      expect((parser.parse(relayed.single.bytes) as SipResponse).statusCode,
+          200);
+    });
+
+    test('serial: 6xx commits immediately; remaining targets never tried',
+        () async {
+      final proxy = forkingProxy(
+        targets: [uasA, uasB, uasC],
+        mode: ForkingMode.serial,
+      );
+      await proxy.handleInbound(
+        inbound(_invite(branch: 'z9hG4bK-uac-serial-6xx'), uacEp),
+      );
+      final fwdA = parser.parse(
+        sent.firstWhere((s) => s.destination == uasA).bytes,
+      ) as SipRequest;
+      sent.clear();
+
+      await proxy.handleInbound(
+        inbound(_response(fwdA, 603, 'Decline', toTag: 'a'), uasA),
+      );
+
+      final relayed =
+          sent.where((s) => s.destination == uacEp && _isResponse(s.bytes));
+      expect(relayed, hasLength(1));
+      expect((parser.parse(relayed.first.bytes) as SipResponse).statusCode,
+          603);
+      final invitesToB =
+          sent.where((s) => s.destination == uasB && !_isResponse(s.bytes));
+      final invitesToC =
+          sent.where((s) => s.destination == uasC && !_isResponse(s.bytes));
+      expect(invitesToB, isEmpty);
+      expect(invitesToC, isEmpty);
+    });
+
+    test('serial: upstream CANCEL drops the queue and cancels current branch',
+        () async {
+      const branch = 'z9hG4bK-uac-serial-cancel';
+      final proxy = forkingProxy(
+        targets: [uasA, uasB, uasC],
+        mode: ForkingMode.serial,
+      );
+      await proxy.handleInbound(inbound(_invite(branch: branch), uacEp));
+      final fwdA = parser.parse(
+        sent.firstWhere((s) => s.destination == uasA).bytes,
+      ) as SipRequest;
+      sent.clear();
+
+      await proxy.handleInbound(inbound(_cancel(branch: branch), uacEp));
+      final cancelsToA = sent
+          .where((s) => s.destination == uasA && !_isResponse(s.bytes))
+          .toList();
+      expect(cancelsToA, hasLength(1));
+      expect((parser.parse(cancelsToA.single.bytes) as SipRequest).method,
+          'CANCEL');
+      expect(
+        sent.where((s) => s.destination == uasB || s.destination == uasC),
+        isEmpty,
+      );
+      sent.clear();
+
+      await proxy.handleInbound(
+        inbound(_response(fwdA, 487, 'Request Terminated', toTag: 'a'), uasA),
+      );
+      expect(
+        sent.where((s) => s.destination == uasB || s.destination == uasC),
+        isEmpty,
+        reason: 'serial queue must not auto-advance after upstream CANCEL',
+      );
     });
 
     test('Timer C fires a CANCEL when a branch produces no final', () async {

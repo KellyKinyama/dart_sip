@@ -18,6 +18,16 @@ typedef NextHopResolver = Future<Endpoint?> Function(SipUri target);
 /// 502 upstream.
 typedef ForkTargetResolver = Future<List<Endpoint>> Function(SipUri target);
 
+/// Forking strategy for INVITEs handled by a [ForkTargetResolver].
+///
+/// * `parallel` — all resolved targets are tried at once (RFC 3261
+///   §16.7 step 4 "parallel").
+/// * `serial` — targets are tried one at a time; the next is started
+///   only after the current one yields a non-2xx, non-6xx final
+///   response. A 2xx or 6xx still commits immediately and any
+///   remaining queued targets are discarded.
+enum ForkingMode { parallel, serial }
+
 /// RFC 3261 §16 stateful proxy on top of [TransactionManager].
 ///
 /// Owns no transport directly — the caller injects a [TransactionManager]
@@ -56,6 +66,7 @@ final class StatefulProxy {
     bool recordRoute = false,
     NextHopResolver? resolveRequestUri,
     ForkTargetResolver? resolveTargets,
+    ForkingMode forkingMode = ForkingMode.parallel,
     Duration timerC = const Duration(minutes: 3),
     void Function(String reason, InboundSipMessage message)? onDrop,
   }) : _defaultMaxForwards = defaultMaxForwards,
@@ -63,6 +74,7 @@ final class StatefulProxy {
        _recordRoute = recordRoute,
        _resolveRequestUri = resolveRequestUri ?? _defaultResolver,
        _resolveTargets = resolveTargets,
+       _forkingMode = forkingMode,
        _timerC = timerC,
        _onDrop = onDrop;
 
@@ -76,6 +88,7 @@ final class StatefulProxy {
   final bool _recordRoute;
   final NextHopResolver _resolveRequestUri;
   final ForkTargetResolver? _resolveTargets;
+  final ForkingMode _forkingMode;
   final Duration _timerC;
   final void Function(String, InboundSipMessage)? _onDrop;
 
@@ -722,12 +735,16 @@ final class StatefulProxy {
     final ctx = _ForkContext(
       serverTx: serverTx,
       upstreamRequest: effective,
+      mode: _forkingMode,
     );
     _forkCtxByServerKey[serverTx.key] = ctx;
 
     final topVia = effective.parseVias().first;
     final baseBranch = _computeBranch(effective, topVia);
 
+    // Build wire form for every destination up-front so per-branch
+    // parse failures are surfaced before we start any client tx.
+    final prepared = <_PendingBranch>[];
     for (var i = 0; i < destinations.length; i++) {
       final dest = destinations[i];
       final perBranch = destinations.length == 1
@@ -743,40 +760,57 @@ final class StatefulProxy {
       final SipRequest outReq;
       try {
         outReq = _parser.parse(outBytes) as SipRequest;
-      } on SipParseError catch (e) {
-        // Skip this branch; if it was the only one, surface 500.
-        if (destinations.length == 1) {
-          _replyOnTx(serverTx, effective, 500, 'Internal: ${e.message}');
-          return;
-        }
+      } on SipParseError {
+        // Skip this branch.
         continue;
       }
-      final clientTx = transactionManager.createInviteClient(
-        request: outReq,
-        requestBytes: outBytes,
-        destination: dest,
+      prepared.add(
+        _PendingBranch(
+          destination: dest,
+          outboundInvite: outReq,
+          outBytes: outBytes,
+        ),
       );
-      final bs = _BranchState(
-        destination: dest,
-        outboundInvite: outReq,
-      );
-      ctx.branches[clientTx] = bs;
-      _forkCtxByClient[clientTx] = ctx;
-      _subscribeBranch(clientTx, ctx, bs);
-      // Timer C — RFC 3261 §16.6 step 11. Started when we send the
-      // INVITE; reset on receipt of any 1xx > 100.
-      bs.timerC = transactionManager.scheduler.schedule(
-        _timerC,
-        () => _onTimerC(ctx, clientTx, bs),
-      );
-      clientTx.start();
     }
 
-    if (ctx.branches.isEmpty) {
-      // Every branch failed to build — reply 500.
+    if (prepared.isEmpty) {
       _forkCtxByServerKey.remove(serverTx.key);
       _replyOnTx(serverTx, effective, 500, 'Internal: no usable branch');
+      return;
     }
+
+    if (ctx.mode == ForkingMode.serial) {
+      // Launch only the first; queue the rest.
+      _launchBranch(ctx, prepared.removeAt(0));
+      ctx.pending.addAll(prepared);
+    } else {
+      for (final p in prepared) {
+        _launchBranch(ctx, p);
+      }
+    }
+  }
+
+  ClientTransaction _launchBranch(_ForkContext ctx, _PendingBranch p) {
+    final clientTx = transactionManager.createInviteClient(
+      request: p.outboundInvite,
+      requestBytes: p.outBytes,
+      destination: p.destination,
+    );
+    final bs = _BranchState(
+      destination: p.destination,
+      outboundInvite: p.outboundInvite,
+    );
+    ctx.branches[clientTx] = bs;
+    _forkCtxByClient[clientTx] = ctx;
+    _subscribeBranch(clientTx, ctx, bs);
+    // Timer C — RFC 3261 §16.6 step 11. Started when we send the
+    // INVITE; reset on receipt of any 1xx > 100.
+    bs.timerC = transactionManager.scheduler.schedule(
+      _timerC,
+      () => _onTimerC(ctx, clientTx, bs),
+    );
+    clientTx.start();
+    return clientTx;
   }
 
   void _subscribeBranch(
@@ -863,6 +897,16 @@ final class StatefulProxy {
     }
     // 3xx-5xx (real) or 408/503 (synthetic) — accumulate for best-of.
     ctx.verdicts.add(verdict);
+    // Serial forking: advance to the next queued target rather than
+    // committing on this branch's failure.
+    if (ctx.mode == ForkingMode.serial &&
+        !ctx.cancelledFromUpstream &&
+        !ctx.committed &&
+        ctx.pending.isNotEmpty &&
+        _allBranchesFinalized(ctx)) {
+      _launchBranch(ctx, ctx.pending.removeAt(0));
+      return;
+    }
     if (!ctx.committed && _allBranchesFinalized(ctx)) {
       _commitBest(ctx);
     }
@@ -909,6 +953,9 @@ final class StatefulProxy {
   }
 
   void _fanoutCancel(_ForkContext ctx, {ClientTransaction? exceptTx}) {
+    // Drop any queued (not-yet-started) serial-mode targets so they
+    // don't auto-start on the cancelled branch's 487.
+    ctx.pending.clear();
     for (final entry in ctx.branches.entries) {
       final tx = entry.key;
       final bs = entry.value;
@@ -972,15 +1019,33 @@ class _InviteContext {
 }
 
 class _ForkContext {
-  _ForkContext({required this.serverTx, required this.upstreamRequest});
+  _ForkContext({
+    required this.serverTx,
+    required this.upstreamRequest,
+    required this.mode,
+  });
 
   final ServerTransaction serverTx;
   final SipRequest upstreamRequest;
+  final ForkingMode mode;
   final Map<ClientTransaction, _BranchState> branches =
       <ClientTransaction, _BranchState>{};
+  final List<_PendingBranch> pending = <_PendingBranch>[];
   final List<_Verdict> verdicts = <_Verdict>[];
   bool committed = false;
   bool cancelledFromUpstream = false;
+}
+
+class _PendingBranch {
+  _PendingBranch({
+    required this.destination,
+    required this.outboundInvite,
+    required this.outBytes,
+  });
+
+  final Endpoint destination;
+  final SipRequest outboundInvite;
+  final Uint8List outBytes;
 }
 
 class _BranchState {
