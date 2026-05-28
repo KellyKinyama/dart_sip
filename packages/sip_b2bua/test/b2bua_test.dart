@@ -104,6 +104,7 @@ String _build200ForBLegInvite(
   required String toTag,
   String body = '',
   String? contentType,
+  String contact = '<sip:bob@192.0.2.20:5060>',
 }) {
   final viaLines = StringBuffer();
   for (final h in invite.headersOf('via')) {
@@ -121,7 +122,7 @@ String _build200ForBLegInvite(
       'To: $to;tag=$toTag\r\n'
       'Call-ID: $callId\r\n'
       'CSeq: $cseq\r\n'
-      'Contact: <sip:bob@192.0.2.20:5060>\r\n'
+      'Contact: $contact\r\n'
       '${ct}Content-Length: ${bodyBytes.length}\r\n\r\n$body';
 }
 
@@ -762,6 +763,72 @@ void main() {
                 r.statusCode == 200 && r.parseCSeq().method == 'UPDATE',
           );
       expect(utf8.decode(aUpdate200.bodyBytes()), answer);
+    });
+
+    test('refreshes peer remote target from re-INVITE 2xx Contact', () async {
+      b2bua = B2bua(
+        aTransport: aT,
+        bTransport: bT,
+        aLocalContact: _aContact,
+        bLocalContact: _bContact,
+        routeInvite: (_) async => B2buaRoute(
+          destination: _bPeerEp,
+          requestUri: SipUri.parse('sip:bob@192.0.2.20:5060'),
+          to: NameAddr.parse('<sip:bob@192.0.2.20:5060>'),
+        ),
+      );
+      await b2bua.start();
+
+      // 1. Establish the call.
+      aT.receive(_aLegInvite());
+      await _pump();
+      final bInvite = _parser.parse(bT.sent.single.bytes) as SipRequest;
+      bT.receive(_build200ForBLegInvite(bInvite, toTag: 'bob-tag'));
+      await _pump();
+      final aLeg200 = aT.sent
+          .map((m) => _parser.parse(m.bytes))
+          .whereType<SipResponse>()
+          .firstWhere((r) => r.statusCode == 200);
+
+      // 2. Caller sends a re-INVITE.
+      aT.receive(_aLegInDialogFor200(
+        'INVITE',
+        aLeg200,
+        branch: 'z9hG4bK-a-reinv-2',
+        cseq: 2,
+        body: 'v=0\r\no=alice 9 9 IN IP4 192.0.2.10\r\n',
+        contentType: 'application/sdp',
+      ));
+      await _pump();
+      final bReInvite = bT.sent
+          .map((m) => _parser.parse(m.bytes))
+          .whereType<SipRequest>()
+          .lastWhere((r) => r.method == 'INVITE');
+
+      // 3. Callee answers with a NEW Contact (target refresh).
+      bT.receive(_build200ForBLegInvite(
+        bReInvite,
+        toTag: 'bob-tag',
+        contact: '<sip:bob@192.0.2.99:5070>',
+      ));
+      await _pump();
+
+      // 4. Caller hangs up. The B2BUA's forwarded BYE on the B-leg
+      //    must target the refreshed contact, not the original.
+      final bSentBefore = bT.sent.length;
+      aT.receive(_aLegByeFor200(aLeg200, branch: 'z9hG4bK-a-bye-tr', cseq: 3));
+      await _pump();
+
+      final bBye = bT.sent
+          .skip(bSentBefore)
+          .map((m) => _parser.parse(m.bytes))
+          .whereType<SipRequest>()
+          .firstWhere((r) => r.method == 'BYE');
+      expect(
+        bBye.requestUri.toString(),
+        'sip:bob@192.0.2.99:5070',
+        reason: 'BYE must use the refreshed remote target',
+      );
     });
   });
 }

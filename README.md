@@ -340,9 +340,16 @@ dart test
   scope for this slice and deferred to Phase 24: target-refresh
   from response Contact, REFER bridging, OPTIONS keep-alive,
   TCP / TLS. ✅
-- **Phase 24+** — Response-Contact target-refresh, REFER
-  bridging, SIP OPTIONS keep-alive (RFC 5626), TCP / TLS
-  transport. Pending.
+- **Phase 24** — Target-refresh from response Contact in
+  `sip_b2bua`. After a 2xx final on a peer-leg re-INVITE or
+  UPDATE, the bridge now calls
+  `dialog.updateRemoteTarget(fin.parseContacts().first)` on the
+  peer dialog (RFC 3261 §12.2.1.2), so subsequent in-dialog
+  requests on that leg target the refreshed contact. Malformed
+  or absent Contact leaves the existing target untouched. 1 new
+  test (249 across the workspace). ✅
+- **Phase 25+** — REFER bridging, SIP OPTIONS keep-alive
+  (RFC 5626), TCP / TLS transport. Pending.
 
 Try the OPTIONS responder:
 

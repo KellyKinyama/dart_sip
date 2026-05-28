@@ -424,6 +424,7 @@ final class B2bua {
       );
       final code = fin.statusCode;
       if (code >= 200 && code < 300) {
+        _refreshTargetFromResponse(route.dialog, fin);
         return UasReply.ok(
           body: fin.bodyBytes(),
           contentType: fin.firstHeader('content-type')?.value().trim(),
@@ -461,6 +462,7 @@ final class B2bua {
       final fin = relayed.fin;
       final code = fin.statusCode;
       if (code >= 200 && code < 300) {
+        _refreshTargetFromResponse(route.dialog, fin);
         // End-to-end ACK on the peer leg (RFC 3261 §13.2.2.4).
         try {
           await _sendDialogAck(
@@ -600,6 +602,19 @@ final class B2bua {
       return (fin: fin, cseq: inviteCseq);
     } finally {
       await sub.cancel();
+    }
+  }
+
+  // Target-refresh on the peer (UAC-side) dialog from a 2xx response
+  // to a re-INVITE or UPDATE, per RFC 3261 §12.2.1.2.
+  void _refreshTargetFromResponse(Dialog dialog, SipResponse fin) {
+    try {
+      final contacts = fin.parseContacts();
+      if (contacts.isNotEmpty) {
+        dialog.updateRemoteTarget(contacts.first);
+      }
+    } catch (_) {
+      // Malformed Contact: keep the existing remote target.
     }
   }
 
