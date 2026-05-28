@@ -241,8 +241,20 @@ dart test
   response. Parallel mode launches all redirect targets at once;
   serial mode pushes them to the head of the queue (highest q
   first). 3 new tests (228 across the workspace). ✅
-- **Phase 17+** — B2BUA glue, hardening (fuzz/property tests,
-  loopback integration). Pending.
+- **Phase 17** — Parser hardening. New seeded fuzz harness in
+  `sip_core` exercising `SipParser.parse` and `SipUri.parse` against
+  ~14 000 inputs per run across seven generators: pure random bytes,
+  truncated valid messages, bit-flipped valid messages, header-line
+  replacement (garbage value, no colon, empty name, oversized name,
+  oversized value), pathological `Content-Length` values, random
+  URI bytes, and mutated valid URIs. The contract under test is
+  narrow: parsing must either return a `SipMessage` / `SipUri` or
+  throw a `SipParseError` — never `RangeError`, `StateError`,
+  `FormatException`, or any uncaught exception. Seeds are
+  deterministic per case for reproducibility. 7 new tests
+  (235 across the workspace). ✅
+- **Phase 18+** — B2BUA glue, loopback UDP integration test,
+  transaction FSM property tests. Pending.
 
 Try the OPTIONS responder:
 
