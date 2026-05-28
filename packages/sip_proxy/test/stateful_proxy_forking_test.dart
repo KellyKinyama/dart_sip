@@ -1,0 +1,371 @@
+import 'dart:async';
+import 'dart:collection';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:sip_core/sip_core.dart';
+import 'package:sip_proxy/sip_proxy.dart';
+import 'package:sip_transaction/sip_transaction.dart';
+import 'package:sip_transport/sip_transport.dart';
+import 'package:test/test.dart';
+
+void main() {
+  group('StatefulProxy forking (RFC 3261 §16.7)', () {
+    late _FakeScheduler scheduler;
+    late List<_Sent> sent;
+    late TransactionManager manager;
+    late Endpoint proxyEp;
+    late Endpoint uacEp;
+    late Endpoint uasA;
+    late Endpoint uasB;
+    late Endpoint uasC;
+    const parser = SipParser();
+
+    setUp(() {
+      scheduler = _FakeScheduler();
+      sent = <_Sent>[];
+      proxyEp = _ep('127.0.0.1', 5060);
+      uacEp = _ep('127.0.0.1', 6001);
+      uasA = _ep('127.0.0.1', 7001);
+      uasB = _ep('127.0.0.1', 7002);
+      uasC = _ep('127.0.0.1', 7003);
+      manager = TransactionManager(
+        scheduler: scheduler,
+        send: (bytes, dest) => sent.add(_Sent(bytes, dest)),
+      );
+    });
+
+    StatefulProxy forkingProxy({
+      required List<Endpoint> targets,
+      Duration timerC = const Duration(minutes: 3),
+    }) =>
+        StatefulProxy(
+          localEndpoint: proxyEp,
+          transactionManager: manager,
+          resolveTargets: (uri) async => targets,
+          timerC: timerC,
+        );
+
+    InboundSipMessage inbound(String wire, Endpoint source) {
+      final msg = parser.parse(_wire(wire));
+      return InboundSipMessage(
+        message: msg,
+        source: source,
+        local: proxyEp,
+        receivedAt: DateTime.now(),
+      );
+    }
+
+    test('fans an INVITE out to all targets with unique branches', () async {
+      final proxy = forkingProxy(targets: [uasA, uasB, uasC]);
+      await proxy.handleInbound(
+        inbound(_invite(branch: 'z9hG4bK-uac-fork-1'), uacEp),
+      );
+      expect(sent, hasLength(3));
+      final branches = <String>{};
+      final destinations = <Endpoint>{};
+      for (final s in sent) {
+        final req = parser.parse(s.bytes) as SipRequest;
+        expect(req.method, 'INVITE');
+        branches.add(req.parseVias().first.branch!);
+        destinations.add(s.destination);
+      }
+      expect(branches, hasLength(3), reason: 'unique branches per fork');
+      expect(destinations, {uasA, uasB, uasC});
+    });
+
+    test('first 2xx wins; other branches receive CANCEL', () async {
+      final proxy = forkingProxy(targets: [uasA, uasB]);
+      await proxy.handleInbound(
+        inbound(_invite(branch: 'z9hG4bK-uac-fork-2'), uacEp),
+      );
+      expect(sent, hasLength(2));
+      final fwdA = parser.parse(
+        sent.firstWhere((s) => s.destination == uasA).bytes,
+      ) as SipRequest;
+      final fwdB = parser.parse(
+        sent.firstWhere((s) => s.destination == uasB).bytes,
+      ) as SipRequest;
+      sent.clear();
+
+      // Branch A answers 200 OK first.
+      await proxy.handleInbound(
+        inbound(_response(fwdA, 200, 'OK', toTag: 'a'), uasA),
+      );
+
+      // Expect: 200 relayed to UAC, and a CANCEL toward uasB.
+      final relayed = sent.where(
+        (s) => s.destination == uacEp && _isResponse(s.bytes),
+      );
+      expect(relayed, hasLength(1));
+      expect((parser.parse(relayed.first.bytes) as SipResponse).statusCode, 200);
+
+      final cancels = sent.where((s) =>
+          s.destination == uasB && !_isResponse(s.bytes));
+      expect(cancels, hasLength(1), reason: 'CANCEL fan-out to losing branch');
+      final cancelReq = parser.parse(cancels.first.bytes) as SipRequest;
+      expect(cancelReq.method, 'CANCEL');
+      expect(
+        cancelReq.parseVias().first.branch,
+        fwdB.parseVias().first.branch,
+        reason: 'CANCEL must share the branch of the original INVITE',
+      );
+    });
+
+    test('all branches fail: lowest class wins (404 beats 500)', () async {
+      final proxy = forkingProxy(targets: [uasA, uasB]);
+      await proxy.handleInbound(
+        inbound(_invite(branch: 'z9hG4bK-uac-fork-3'), uacEp),
+      );
+      final fwdA = parser.parse(
+        sent.firstWhere((s) => s.destination == uasA).bytes,
+      ) as SipRequest;
+      final fwdB = parser.parse(
+        sent.firstWhere((s) => s.destination == uasB).bytes,
+      ) as SipRequest;
+      sent.clear();
+
+      // Branch A → 500. Wait for ACK absorption; nothing forwarded yet.
+      await proxy.handleInbound(
+        inbound(_response(fwdA, 500, 'Server Error', toTag: 'a'), uasA),
+      );
+      // The proxy MUST send an ACK on the failed INVITE client tx,
+      // but it must NOT yet forward upstream (B still pending).
+      final upstreamSoFar =
+          sent.where((s) => s.destination == uacEp && _isResponse(s.bytes));
+      expect(upstreamSoFar, isEmpty,
+          reason: 'wait for all branches before best-of');
+
+      sent.clear();
+      await proxy.handleInbound(
+        inbound(_response(fwdB, 404, 'Not Found', toTag: 'b'), uasB),
+      );
+      final upstream = sent.where(
+        (s) => s.destination == uacEp && _isResponse(s.bytes),
+      );
+      expect(upstream, hasLength(1));
+      expect((parser.parse(upstream.first.bytes) as SipResponse).statusCode,
+          404, reason: 'class 4xx beats class 5xx');
+    });
+
+    test('6xx commits immediately and CANCELs remaining branches', () async {
+      final proxy = forkingProxy(targets: [uasA, uasB]);
+      await proxy.handleInbound(
+        inbound(_invite(branch: 'z9hG4bK-uac-fork-4'), uacEp),
+      );
+      final fwdA = parser.parse(
+        sent.firstWhere((s) => s.destination == uasA).bytes,
+      ) as SipRequest;
+      sent.clear();
+
+      // Branch A returns 603 Decline.
+      await proxy.handleInbound(
+        inbound(_response(fwdA, 603, 'Decline', toTag: 'a'), uasA),
+      );
+
+      // Upstream got the 603; branch B got a CANCEL.
+      final relayed =
+          sent.where((s) => s.destination == uacEp && _isResponse(s.bytes));
+      expect(relayed, hasLength(1));
+      expect((parser.parse(relayed.first.bytes) as SipResponse).statusCode,
+          603);
+      final cancels = sent.where(
+        (s) => s.destination == uasB && !_isResponse(s.bytes),
+      );
+      expect(cancels, hasLength(1));
+    });
+
+    test('upstream CANCEL fans out to every pending branch', () async {
+      const branch = 'z9hG4bK-uac-fork-cancel';
+      final proxy = forkingProxy(targets: [uasA, uasB, uasC]);
+      await proxy.handleInbound(inbound(_invite(branch: branch), uacEp));
+      sent.clear();
+
+      await proxy.handleInbound(inbound(_cancel(branch: branch), uacEp));
+
+      // 200 OK to CANCEL downstream + one CANCEL per pending branch.
+      final downstreamReplies =
+          sent.where((s) => s.destination == uacEp && _isResponse(s.bytes));
+      expect(downstreamReplies, hasLength(1));
+      expect(
+        (parser.parse(downstreamReplies.first.bytes) as SipResponse).statusCode,
+        200,
+      );
+      final perTarget = <Endpoint, int>{};
+      for (final s in sent) {
+        if (s.destination == uacEp) continue;
+        if (_isResponse(s.bytes)) continue;
+        final m = parser.parse(s.bytes) as SipRequest;
+        if (m.method != 'CANCEL') continue;
+        perTarget[s.destination] = (perTarget[s.destination] ?? 0) + 1;
+      }
+      expect(perTarget[uasA], 1);
+      expect(perTarget[uasB], 1);
+      expect(perTarget[uasC], 1);
+    });
+
+    test('Timer C fires a CANCEL when a branch produces no final', () async {
+      final proxy = forkingProxy(
+        targets: [uasA],
+        timerC: const Duration(seconds: 5),
+      );
+      await proxy.handleInbound(
+        inbound(_invite(branch: 'z9hG4bK-uac-fork-tc'), uacEp),
+      );
+      final fwdA = parser.parse(
+        sent.firstWhere((s) => s.destination == uasA).bytes,
+      ) as SipRequest;
+      sent.clear();
+
+      // Branch sends 180 Ringing (resets Timer C to a fresh 5s).
+      await proxy.handleInbound(
+        inbound(_response(fwdA, 180, 'Ringing', toTag: 'a'), uasA),
+      );
+      sent.clear();
+
+      // Drive virtual time past the reset Timer C.
+      scheduler.advance(const Duration(seconds: 6));
+      await Future<void>.delayed(Duration.zero);
+
+      final cancels = sent.where(
+        (s) => s.destination == uasA && !_isResponse(s.bytes),
+      );
+      expect(cancels, isNotEmpty, reason: 'Timer C must CANCEL the branch');
+      final cancelReq = parser.parse(cancels.first.bytes) as SipRequest;
+      expect(cancelReq.method, 'CANCEL');
+      expect(
+        cancelReq.parseVias().first.branch,
+        fwdA.parseVias().first.branch,
+      );
+    });
+  });
+}
+
+// ---------------- helpers ----------------
+
+bool _isResponse(Uint8List bytes) =>
+    bytes.length >= 4 &&
+    bytes[0] == 0x53 &&
+    bytes[1] == 0x49 &&
+    bytes[2] == 0x50 &&
+    bytes[3] == 0x2F;
+
+Uint8List _wire(String s) => Uint8List.fromList(utf8.encode(s));
+
+Endpoint _ep(String host, int port) => Endpoint(
+      address: InternetAddress(host),
+      port: port,
+      protocol: TransportProtocol.udp,
+    );
+
+String _invite({required String branch}) =>
+    'INVITE sip:bob@uas.test:7001 SIP/2.0\r\n'
+    'Via: SIP/2.0/UDP 127.0.0.1:6001;branch=$branch\r\n'
+    'Max-Forwards: 70\r\n'
+    'To: <sip:bob@uas.test:7001>\r\n'
+    'From: <sip:alice@uac.test>;tag=a\r\n'
+    'Call-ID: c-$branch\r\n'
+    'CSeq: 1 INVITE\r\n'
+    'Content-Length: 0\r\n'
+    '\r\n';
+
+String _cancel({required String branch}) =>
+    'CANCEL sip:bob@uas.test:7001 SIP/2.0\r\n'
+    'Via: SIP/2.0/UDP 127.0.0.1:6001;branch=$branch\r\n'
+    'Max-Forwards: 70\r\n'
+    'To: <sip:bob@uas.test:7001>\r\n'
+    'From: <sip:alice@uac.test>;tag=a\r\n'
+    'Call-ID: c-$branch\r\n'
+    'CSeq: 1 CANCEL\r\n'
+    'Content-Length: 0\r\n'
+    '\r\n';
+
+String _response(
+  SipRequest req,
+  int status,
+  String reason, {
+  required String toTag,
+}) {
+  final viaLines = StringBuffer();
+  for (final h in req.headersOf('via')) {
+    viaLines.write('Via: ${h.value()}\r\n');
+  }
+  final toValue = req.firstHeader('to')!.value();
+  final toFinal = toValue.contains(';tag=') ? toValue : '$toValue;tag=$toTag';
+  return 'SIP/2.0 $status $reason\r\n'
+      '$viaLines'
+      'From: ${req.firstHeader('from')!.value()}\r\n'
+      'To: $toFinal\r\n'
+      'Call-ID: ${req.callId}\r\n'
+      'CSeq: ${req.firstHeader('cseq')!.value()}\r\n'
+      'Content-Length: 0\r\n'
+      '\r\n';
+}
+
+class _Sent {
+  _Sent(this.bytes, this.destination);
+  final Uint8List bytes;
+  final Endpoint destination;
+
+  @override
+  String toString() =>
+      '_Sent(${bytes.length}B -> ${destination.address.address}:${destination.port})';
+}
+
+/// Inline copy of the FakeScheduler used by sibling proxy tests.
+final class _FakeScheduler implements Scheduler {
+  Duration _now = Duration.zero;
+  int _seq = 0;
+  final List<_FakeTask> _tasks = <_FakeTask>[];
+
+  Duration get now => _now;
+  UnmodifiableListView<Duration> get pendingDelays {
+    final live = _tasks.where((t) => !t.cancelled).toList()..sort(_cmp);
+    return UnmodifiableListView(live.map((t) => t.fireAt - _now).toList());
+  }
+
+  @override
+  ScheduledTask schedule(Duration delay, void Function() callback) {
+    final t = _FakeTask(_now + delay, _seq++, callback);
+    _tasks.add(t);
+    return t;
+  }
+
+  void advance(Duration delta) {
+    final target = _now + delta;
+    while (true) {
+      _tasks.removeWhere((t) => t.cancelled);
+      _tasks.sort(_cmp);
+      if (_tasks.isEmpty || _tasks.first.fireAt > target) break;
+      final next = _tasks.removeAt(0);
+      _now = next.fireAt;
+      next.fire();
+    }
+    _now = target;
+  }
+
+  static int _cmp(_FakeTask a, _FakeTask b) {
+    final c = a.fireAt.compareTo(b.fireAt);
+    return c != 0 ? c : a.seq.compareTo(b.seq);
+  }
+}
+
+final class _FakeTask implements ScheduledTask {
+  _FakeTask(this.fireAt, this.seq, this.callback);
+  final Duration fireAt;
+  final int seq;
+  final void Function() callback;
+  var cancelled = false;
+
+  void fire() {
+    if (cancelled) return;
+    callback();
+  }
+
+  @override
+  void cancel() => cancelled = true;
+
+  @override
+  bool get isCancelled => cancelled;
+}

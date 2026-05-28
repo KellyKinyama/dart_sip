@@ -1,0 +1,16 @@
+name: sip_dialog
+description: RFC 3261 §12 SIP dialog layer — dialog identifiers, state machine, UAS/UAC construction, in-dialog request building with loose/strict route handling, and an in-memory dialog store.
+version: 0.0.1
+publish_to: none
+
+environment:
+  sdk: ^3.5.0
+
+dependencies:
+  meta: ^1.15.0
+  sip_core:
+    path: ../sip_core
+
+dev_dependencies:
+  lints: ^5.0.0
+  test: ^1.25.0

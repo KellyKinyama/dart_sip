@@ -1,0 +1,11 @@
+.dart_tool/
+.packages
+build/
+pubspec.lock
+**/.dart_tool/
+**/pubspec.lock
+**/benchmark/*.exe
+.idea/
+.vscode/
+*.iml
+coverage/

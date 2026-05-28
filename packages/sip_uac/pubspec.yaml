@@ -1,0 +1,22 @@
+name: sip_uac
+description: RFC 3261 §8.1 / §13 / §9 UAC initiator — builds out-of-dialog requests, correlates responses by client transaction, exposes per-request response streams, creates UAC-side dialogs, auto-ACKs non-2xx INVITEs, and ships CANCEL.
+version: 0.0.1
+publish_to: none
+
+environment:
+  sdk: ^3.5.0
+
+dependencies:
+  meta: ^1.15.0
+  sip_core:
+    path: ../sip_core
+  sip_dialog:
+    path: ../sip_dialog
+  sip_transaction:
+    path: ../sip_transaction
+  sip_transport:
+    path: ../sip_transport
+
+dev_dependencies:
+  lints: ^5.0.0
+  test: ^1.25.0

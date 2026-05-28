@@ -1,0 +1,240 @@
+# dart_sip
+
+Pure-Dart, Kamailio-inspired SIP server. Work-in-progress scaffold.
+
+## Layout
+
+- `packages/sip_core` — message model, byte-oriented parser, URI, typed
+  headers (Via, From/To/Contact, CSeq, Authorization/WWW-Authenticate).
+- `packages/sip_transport` — transport layer. Ships UDP, TCP, TLS,
+  WS, and WSS behind one `SipTransport` interface; TCP/TLS share a
+  `StreamSipTransportBase` (Content-Length framing via
+  `SipStreamFramer`, per-peer pool, idle close); WS/WSS share a
+  `WebSocketSipTransportBase` (frame-delimited, RFC 7118 keep-alive
+  tolerance, binary-only outbound).
+- `packages/sip_proxy` — routing layer.
+  - **Stateless** RFC 3261 §16.11 proxy (forward by Request-URI,
+    decrement Max-Forwards, push/pop Via, RFC 3581 response routing).
+  - **Stateful** RFC 3261 §16 proxy built on `sip_transaction`:
+    server-tx absorbs request retransmissions, client-tx drives
+    outbound retransmits and synthesizes 408 on timeout / 503 on
+    transport failure; CANCEL routing (§16.10), Record-Route /
+    loose-routing (§16.4), stateless 2xx-ACK forwarding (§17.1.1.3).
+  - **Parallel forking** (§16.7) when constructed with a
+    `resolveTargets:` callback: N parallel INVITE client transactions
+    share one server transaction, best-response aggregation (lowest
+    class wins; 2xx and 6xx commit immediately and CANCEL the rest;
+    503 deprioritised unless sole response), CANCEL fan-out on
+    upstream CANCEL, per-branch Timer C (§16.6 step 11).
+- `packages/sip_transaction` — RFC 3261 §17 transaction layer.
+  INVITE/non-INVITE × client/server FSMs with injectable
+  `Clock`/`Scheduler`, transaction key matching, `TransactionManager`.
+- `packages/sip_auth` — RFC 3261 §22 / RFC 7616 HTTP Digest auth:
+  server-side `DigestChallenger` + pluggable `NonceStore` (TTL +
+  per-nonce `nc` watermark for replay protection), client-side
+  `DigestResponder` test helper. MD5 and SHA-256.
+- `packages/sip_registrar` — RFC 3261 §10.3 SIP Registrar.
+  `InMemoryLocationService` (AOR → bindings) and a `Registrar` that
+  processes REGISTER (Min-Expires 423, `*` wildcard de-registration,
+  Call-ID/CSeq ordering, query mode) and optionally challenges via
+  `sip_auth`.
+- `packages/sip_dialog` — RFC 3261 §12 dialog layer: `DialogId`,
+  `Dialog` with UAS/UAC constructors, early→confirmed→terminated
+  state machine, target refresh, monotonic-CSeq enforcement, and an
+  in-dialog request builder that handles loose and strict route
+  sets. `InMemoryDialogStore`.
+- `packages/sip_uas` — RFC 3261 §8.2 UAS runner: binds `sip_dialog`
+  to a `SipTransport`; dispatches INVITE / in-dialog / ACK /
+  non-dialog requests to app callbacks; ships a `UasReply` value
+  type and a public response builder. Two runners on a shared
+  context: `UasRunner` (no FSM) and `TransactionalUasRunner`
+  (drives every inbound request through `sip_transaction`'s §17.2
+  server FSMs — absorbs request retransmissions, runs Timer G
+  non-2xx response retransmits, Timer H ACK timeout, Timer J / I
+  termination).
+- `packages/sip_uac` — RFC 3261 §8.1 / §13 / §9 UAC initiator:
+  builds out-of-dialog requests with auto-stamped Call-ID /
+  From-tag / top-Via branch, correlates responses to client
+  transactions, builds UAC-side dialogs on the first tag-bearing
+  response, auto-emits the in-transaction ACK on non-2xx INVITE
+  finals, exposes end-to-end `ack()` (§13.2.2.4) and `cancel()`
+  (§9.1). Ships two runners on a shared `UacRequestHandle` API:
+  `UacRunner` (no FSM; useful for reliable transports and tests)
+  and `TransactionalUacRunner` (drives every request through
+  `sip_transaction` — Timer A/E retransmissions, Timer B/F
+  timeouts surfaced as `UacTransactionTimeoutException`,
+  in-transaction non-2xx ACK as part of the FSM, CANCEL as its
+  own non-INVITE client tx).
+- `packages/sip_dns` — RFC 3263 SIP server location. Pluggable
+  `DnsResolver` interface (NAPTR / SRV / A), an
+  `InMemoryDnsResolver` for tests, an A-only `SystemDnsResolver`
+  built on `dart:io InternetAddress.lookup`, and `SipResolver`
+  which implements the §4 selection algorithm: URI transport
+  selection (scheme / `transport=` param), numeric-IP / explicit-
+  port shortcuts, NAPTR (`SIP+D2U` / `SIP+D2T` / `SIPS+D2T` /
+  `SIP+D2W` / `SIPS+D2W`), SRV with RFC 2782 weighted random
+  selection within a priority group, and A-record fallback with
+  the default port for the chosen transport.
+- (later) `sip_store`, `sip_rpc`, `sip_app`.
+
+## Bootstrap
+
+```powershell
+dart pub global activate melos
+melos bootstrap
+melos run analyze
+melos run test
+```
+
+Or per-package:
+
+```powershell
+cd packages/sip_core
+dart pub get
+dart test
+```
+
+## Status
+
+- **Phase 0** — monorepo scaffold. ✅
+- **Phase 1** — `sip_core`: byte-oriented parser, URI, typed headers,
+  message accessors; 23 tests; AOT bench ~8.4 µs / wire parse. ✅
+- **Phase 2** — `sip_transport`: single-Isolate UDP transport
+  (`UdpSipTransport`) with loopback round-trip test and an
+  `options_responder` example. ✅ (Isolate fan-out deferred to 2.5.)
+- **Phase 3** — `sip_proxy`: `SipWireBuilder` for edit-and-reserialize,
+  `StatelessProxy` (§16.11), `SipProxyRunner` glue, full UAC→Proxy→UAS
+  end-to-end test (INVITE forward + 200 OK relay + 483 Too Many Hops).
+  ✅
+- **Phase 4** — `sip_transaction`: RFC 3261 §17 transaction layer.
+  All four FSMs (INVITE/non-INVITE × client/server) with timers driven
+  by an injectable `Scheduler` (real `SystemScheduler` for prod, in-test
+  `FakeScheduler` advances virtual time deterministically). RFC 3261
+  §17.2.3 transaction-key matching (ACK→INVITE collapse), ACK builder
+  for non-2xx finals, `TransactionManager` table. 30 tests. ✅
+- **Phase 4.5** — `StatefulProxy` + `StatefulProxyRunner` in
+  `sip_proxy`. INVITE & non-INVITE proxying with absorbed request
+  retransmissions, response relay (Via popped per hop), synthetic
+  408 / 503 / 483 / 400 failure responses. 8 new tests. ✅
+- **Phase 4.6** — `StatefulProxy` dialog/routing support: CANCEL
+  matching against in-flight INVITE server tx with 200 OK locally and
+  upstream CANCEL with the outbound INVITE's branch + CSeq (§16.10);
+  configurable Record-Route insertion on dialog-creating methods
+  (§16.6.4); loose-routing pop of our own top `Route` header and
+  routing to next-hop URI when present (§16.4); stateless forwarding
+  of 2xx ACK end-to-end (§17.1.1.3). 6 new tests (24 in `sip_proxy`,
+  80 across the workspace). ✅
+- **Phase 5** — `sip_auth` (Digest, RFC 3261 §22 / RFC 7616) and
+  `sip_registrar` (RFC 3261 §10.3 REGISTER): in-memory location
+  service, Min-Expires 423, `*` wildcard de-registration, Call-ID +
+  CSeq ordering, optional Digest challenge integration, and a
+  `RegistrarRunner` that binds the registrar to any `SipTransport`.
+  18 + 19 = 37 new tests (117 across the workspace). ✅
+- **Phase 6** — `TcpSipTransport` (RFC 3261 §18.2) on top of a
+  reusable `SipStreamFramer`: listening server + on-demand outbound
+  dial with per-peer connection pooling and an idle-close timer.
+  8 framer + 5 TCP integration tests (130 across the workspace).
+  TLS → 6.5, WS → 6.6. ✅
+- **Phase 6.5** — `TlsSipTransport` (RFC 3261 §26.2) sharing the new
+  `StreamSipTransportBase` with TCP: `SecureServerSocket` /
+  `SecureSocket` underneath, server `SecurityContext` required,
+  optional client context + `onBadCertificate` for self-signed
+  deployments. 3 TLS integration tests (133 across the workspace).
+  WS → 6.6. ✅
+- **Phase 6.6** — `WsSipTransport` and `WssSipTransport` (RFC 7118).
+  Frame-delimited; tolerates `CRLF` / `CRLFCRLF` keep-alive text
+  frames; emits binary frames outbound; refuses non-`sip` subprotocol
+  upgrades; returns 426 to plain HTTP. 6 WS + 1 WSS integration
+  tests (140 across the workspace). ✅
+- **Phase 7** — `sip_dialog` (RFC 3261 §12): `DialogId`, `Dialog`
+  with UAS/UAC constructors, early→confirmed→terminated state
+  machine, monotonic-CSeq enforcement, target refresh, and an
+  in-dialog request builder that honors loose and strict route
+  handling per §12.2.1.1 / §16.12. 18 new tests (158 across the
+  workspace). ✅
+- **Phase 8** — `sip_uas` (RFC 3261 §8.2): `UasRunner` binds
+  `sip_dialog` to a `SipTransport` and dispatches INVITEs (with
+  per-INVITE early dialog + provisional support), in-dialog requests
+  (BYE / re-INVITE target refresh / monotonic CSeq), ACK on 2xx, and
+  non-dialog requests to app callbacks. Ships a `UasReply` value
+  type and a public response builder. 13 new tests (171 across the
+  workspace). ✅
+- **Phase 9** — `sip_uac` (RFC 3261 §8.1 / §13 / §9): `UacRunner`
+  builds out-of-dialog requests, mints Call-ID / From-tag /
+  top-Via branch, correlates responses to client transactions by
+  (branch, CSeq.method), surfaces each transaction as a typed
+  handle, builds UAC-side dialogs from the first tag-bearing
+  response (early on 1xx-with-tag, confirmed on 2xx per §12.1.2),
+  auto-emits the in-transaction ACK on non-2xx INVITE finals
+  (§17.1.1.3), and exposes end-to-end `ack()` (§13.2.2.4) and
+  `cancel()` (§9.1). 13 new tests (184 across the workspace). ✅
+- **Phase 10** — `sip_uac` × `sip_transaction`: extracted the
+  request-bytes builder + UAC handle types into reusable modules
+  (`request_ctx.dart`, `handle.dart`) and added
+  `TransactionalUacRunner`, which drives every request through
+  RFC 3261 §17 client FSMs. Timer A / E retransmissions, Timer B /
+  F timeouts (surfaced as `UacTransactionTimeoutException`) and
+  the in-transaction non-2xx ACK (§17.1.1.3) are now the FSM's
+  job; CANCEL runs as its own non-INVITE client transaction
+  (§9.1) so its retransmissions and Timer F are tracked too; the
+  2xx end-to-end ACK still ships transaction-less per §13.2.2.4.
+  8 new tests (192 across the workspace). ✅
+- **Phase 11** — `sip_uas` × `sip_transaction`: extracted the
+  invite-context + handler typedefs into `uas_context.dart` so
+  both runners share the same handler surface, and added
+  `TransactionalUasRunner`, which routes every reply through a
+  RFC 3261 §17.2 server FSM. INVITE retransmissions are absorbed
+  by the server tx (handler runs once); non-2xx finals are
+  retransmitted on Timer G and bounded by Timer H; the
+  in-transaction non-2xx ACK collapses the tx to Confirmed and
+  Timer I terminates it (§17.2.1); non-INVITE final responses sit
+  in Completed until Timer J (§17.2.2); end-to-end 2xx ACKs
+  arrive as fresh requests (no server tx per §17.1.1.2) and are
+  dispatched to `onAck` via the dialog lookup. 8 new tests (200
+  across the workspace). ✅
+- **Phase 12** — `sip_dns` (RFC 3263): pluggable `DnsResolver`
+  interface, in-memory test resolver, A-only system resolver
+  (degrades NAPTR/SRV to empty), and `SipResolver` implementing
+  the §4 SIP URI → ordered `List<Endpoint>` algorithm. Covers URI
+  transport selection, numeric-IP / explicit-port shortcuts,
+  NAPTR filtering by service (`SIP+D2U` / `SIP+D2T` / `SIPS+D2T` /
+  `SIP+D2W` / `SIPS+D2W`), SRV expansion with RFC 2782 weighted
+  random selection within a priority group, and A-record
+  fallback. 14 new tests (214 across the workspace). ✅
+- **Phase 13** — `sip_proxy` parallel forking (RFC 3261 §16.7).
+  New `ForkTargetResolver` ctor hook on `StatefulProxy`: when set,
+  every INVITE fans out across N targets as parallel client
+  transactions sharing one server transaction. Each branch gets a
+  unique Via branch (`<base>.f<i>`). Response aggregation per §16.7
+  step 6 — 2xx commits and CANCELs the rest (§16.7 #5; subsequent
+  2xx are also forwarded), 6xx commits and CANCELs the rest, 3xx-5xx
+  accumulate until every branch finalises and then the lowest class
+  wins (503 is deprioritised unless it is the only response).
+  Upstream CANCEL fans out to every pending branch (§16.10).
+  Per-branch Timer C (§16.6 step 11, default 3 min, reset on 1xx>100)
+  sends CANCEL if a branch goes silent. `ForkAction` added to the
+  stateless `Router` action set for symmetry. 6 new tests
+  (220 across the workspace). ✅
+- **Phase 14+** — B2BUA glue, 3xx redirect recursion / serial
+  forking, 401/407 challenge aggregation, hardening. Pending.
+
+Try the OPTIONS responder:
+
+```powershell
+cd packages/sip_transport
+dart run example/options_responder.dart 5070
+```
+
+Try the stateless proxy:
+
+```powershell
+cd packages/sip_proxy
+dart run example/stateless_proxy_server.dart 5060
+```
+
+Try the registrar:
+
+```powershell
+cd packages/sip_registrar
+dart run example/registrar_server.dart 5060 sip.local
+```
