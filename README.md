@@ -380,8 +380,19 @@ dart test
   `400`. This closes the end-to-end REFER story: the referee
   side's progress NOTIFYs now reach the referrer side
   unchanged. 2 new tests (256 across the workspace). ✅
-- **Phase 28+** — Outbound flow recovery on keep-alive death,
-  REGISTER persistence, TLS-side B2BUA bridging. Pending.
+- **Phase 28** — UAC-side PRACK auto-emit in
+  `TransactionalUacRunner` (RFC 3262). Opt-in `autoPrack: true`
+  ctor flag: on a reliable provisional (1xx with `Require:
+  100rel` and an integer `RSeq`) the runner auto-builds a
+  PRACK on the early dialog with `RAck: <rseq> <inv-cseq>
+  INVITE` and dispatches it as its own non-INVITE client
+  transaction. Duplicate `RSeq`s caused by UAS retransmission
+  are deduped per dialog. UAS-side reliable provisional
+  sending (RSeq generation + retransmit-until-PRACK) remains
+  out of scope. 3 new tests (259 across the workspace). ✅
+- **Phase 29+** — UAS-side reliable provisionals, outbound
+  flow recovery on keep-alive death, REGISTER persistence,
+  TLS-side B2BUA bridging. Pending.
 
 Try the OPTIONS responder:
 

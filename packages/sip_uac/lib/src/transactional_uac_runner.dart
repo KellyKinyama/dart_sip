@@ -73,6 +73,7 @@ final class TransactionalUacRunner implements UacRunnerOps {
     String Function()? callIdFactory,
     void Function(Object error, StackTrace st)? onError,
     Random? random,
+    this.autoPrack = false,
   })  : dialogStore = dialogStore ?? InMemoryDialogStore(),
         _viaSentBy = viaSentBy,
         _branchFactory =
@@ -107,6 +108,20 @@ final class TransactionalUacRunner implements UacRunnerOps {
   final String Function() _tagFactory;
   final String Function() _callIdFactory;
   final void Function(Object, StackTrace)? _onError;
+
+  /// When `true`, automatically emit a PRACK (RFC 3262) on every
+  /// reliable provisional response (1xx carrying `Require: 100rel`
+  /// and an `RSeq`) once an early dialog has been established by
+  /// the to-tag. PRACK retransmissions of the same `RSeq` (caused
+  /// by the UAS retransmitting the reliable provisional until
+  /// acknowledged) are deduped per dialog. The caller is
+  /// responsible for advertising `Supported: 100rel` in the
+  /// originating INVITE via `OutboundRequest.extraHeaders` when
+  /// negotiation is required.
+  final bool autoPrack;
+
+  final Map<DialogId, Set<int>> _prackedRSeqsByDialog =
+      <DialogId, Set<int>>{};
 
   final Map<TransactionKey, UacRequestHandle> _byKey = {};
   StreamSubscription<InboundSipMessage>? _sub;
@@ -213,6 +228,7 @@ final class TransactionalUacRunner implements UacRunnerOps {
           case ProvisionalResponseEvent(:final response):
             if (isInvite) {
               _maybePromoteDialog(handle as UacInviteHandle, response);
+              _maybeSendPrack(handle, response);
             }
             handle.emit(response);
           case FinalResponseEvent(:final response):
@@ -264,6 +280,66 @@ final class TransactionalUacRunner implements UacRunnerOps {
       dialog.confirm();
       dialogStore.put(dialog);
     }
+  }
+
+  // RFC 3262: when a UAS sends a reliable 1xx (`Require: 100rel`
+  // and a strictly-increasing `RSeq`), the UAC ACKs it with a
+  // PRACK request that echoes the RSeq + INVITE CSeq in `RAck`.
+  // The UAS retransmits the reliable 1xx until PRACK arrives, so
+  // we dedupe per dialog by RSeq to send PRACK only once.
+  void _maybeSendPrack(UacInviteHandle handle, SipResponse rsp) {
+    if (!autoPrack) return;
+    final dialog = handle.dialog;
+    if (dialog == null) return;
+    final require = rsp.firstHeader('require')?.value();
+    if (require == null || !_hasToken(require, '100rel')) return;
+    final rseqRaw = rsp.firstHeader('rseq')?.value().trim();
+    final rseq = rseqRaw == null ? null : int.tryParse(rseqRaw);
+    if (rseq == null) return;
+    final acked =
+        _prackedRSeqsByDialog.putIfAbsent(dialog.id, () => <int>{});
+    if (!acked.add(rseq)) return;
+
+    final branch = '$_magicCookie${_branchFactory()}';
+    final sentBy = _viaSentBy ?? transport.localEndpoint;
+    final via = ViaHeader(
+      protocolName: 'SIP',
+      protocolVersion: '2.0',
+      transport: sentBy.protocol.token,
+      host: sentBy.address.address,
+      port: sentBy.port,
+      params: SipParams.fromEntries(<MapEntry<String, String?>>[
+        MapEntry('branch', branch),
+      ]),
+    );
+    final bytes = dialog.buildRequest(
+      method: 'PRACK',
+      via: via,
+      contact: localContact,
+      extraHeaders: <MapEntry<String, String>>[
+        MapEntry('RAck', '$rseq ${handle.ctx.cseq} INVITE'),
+      ],
+    );
+    final parsed = const SipParser().parse(bytes) as SipRequest;
+    final tx = manager.createNonInviteClient(
+      request: parsed,
+      requestBytes: Uint8List.fromList(bytes),
+      destination: handle.ctx.destination,
+    );
+    tx.events.listen((evt) {
+      if (evt is TransportFailureEvent) {
+        _onError?.call(evt.error, StackTrace.current);
+      }
+    });
+    tx.start();
+  }
+
+  static bool _hasToken(String headerValue, String token) {
+    final lowerToken = token.toLowerCase();
+    for (final t in headerValue.split(',')) {
+      if (t.trim().toLowerCase() == lowerToken) return true;
+    }
+    return false;
   }
 
   @override

@@ -376,6 +376,158 @@ void main() {
         handle.finalResponse,
         throwsA(isA<UacTransactionTimeoutException>()),
       );
+      sched.advance(_testTimers.sixtyFourT1 + const Duration(milliseconds: 1));
+      await expectLater(
+        handle.finalResponse,
+        throwsA(isA<UacTransactionTimeoutException>()),
+      );
+      sched.drain();
+      await runner.stop();
+      await t.close();
+    });
+  });
+
+  group('TransactionalUacRunner — PRACK (RFC 3262)', () {
+    String reliableProvisional({
+      required Uint8List forRequest,
+      required int rseq,
+      required String toTag,
+    }) {
+      final req = _parseRequest(forRequest);
+      final via = req.firstHeader('via')!.value();
+      final from = req.firstHeader('from')!.value();
+      final callId = req.callId!;
+      final cseq = req.parseCSeq();
+      final to = req.parseTo();
+      final toLine =
+          '${to.hasAngleBrackets || to.displayName != null ? '<${to.uri}>' : '${to.uri}'};tag=$toTag';
+      return 'SIP/2.0 183 Session Progress\r\n'
+          'Via: $via\r\n'
+          'From: $from\r\n'
+          'To: $toLine\r\n'
+          'Call-ID: $callId\r\n'
+          'CSeq: ${cseq.sequence} ${cseq.method}\r\n'
+          'Contact: <sip:bob@192.0.2.30:5060>\r\n'
+          'Require: 100rel\r\n'
+          'RSeq: $rseq\r\n'
+          'Content-Length: 0\r\n\r\n';
+    }
+
+    test('auto-sends PRACK with RAck on reliable 1xx', () async {
+      final t = _FakeTransport();
+      final sched = FakeScheduler();
+      final runner = TransactionalUacRunner(
+        transport: t,
+        localContact: _localContact,
+        scheduler: sched,
+        timers: _testTimers,
+        autoPrack: true,
+      )..start();
+
+      final handle = await runner.send(_invite(), _peerEp);
+      final invite = _parseRequest(handle.requestBytes);
+      expect(t.sent, hasLength(1));
+
+      t.receive(reliableProvisional(
+        forRequest: handle.requestBytes,
+        rseq: 1,
+        toTag: 'bob-1',
+      ));
+      await Future<void>.delayed(Duration.zero);
+
+      final prack = t.sent
+          .map((s) => _parseRequest(s.bytes))
+          .firstWhere((r) => r.method == 'PRACK');
+      expect(prack.callId, invite.callId);
+      expect(prack.parseTo().tag, 'bob-1');
+      expect(prack.firstHeader('rack')?.value(),
+          '1 ${invite.parseCSeq().sequence} INVITE');
+
+      // Retransmitted reliable 1xx with same RSeq must not produce
+      // a second PRACK.
+      t.receive(reliableProvisional(
+        forRequest: handle.requestBytes,
+        rseq: 1,
+        toTag: 'bob-1',
+      ));
+      await Future<void>.delayed(Duration.zero);
+      final prackCount =
+          t.sent.where((s) => _parseRequest(s.bytes).method == 'PRACK').length;
+      expect(prackCount, 1);
+
+      // Final 200 OK then ACK completes the INVITE cleanly.
+      t.receive(_response(
+        forRequest: handle.requestBytes,
+        status: 200,
+        reason: 'OK',
+        toTag: 'bob-1',
+        contact: '<sip:bob@192.0.2.30:5060>',
+      ));
+      final fin = await handle.finalResponse
+          .timeout(const Duration(seconds: 1));
+      expect(fin.statusCode, 200);
+
+      sched.drain();
+      await runner.stop();
+      await t.close();
+    });
+
+    test('does not PRACK an unreliable 1xx', () async {
+      final t = _FakeTransport();
+      final sched = FakeScheduler();
+      final runner = TransactionalUacRunner(
+        transport: t,
+        localContact: _localContact,
+        scheduler: sched,
+        timers: _testTimers,
+        autoPrack: true,
+      )..start();
+
+      final handle = await runner.send(_invite(), _peerEp);
+      // 180 Ringing WITHOUT Require: 100rel / RSeq.
+      t.receive(_response(
+        forRequest: handle.requestBytes,
+        status: 180,
+        reason: 'Ringing',
+        toTag: 'bob-2',
+        contact: '<sip:bob@192.0.2.30:5060>',
+      ));
+      await Future<void>.delayed(Duration.zero);
+
+      expect(
+        t.sent.where((s) => _parseRequest(s.bytes).method == 'PRACK'),
+        isEmpty,
+      );
+
+      sched.drain();
+      await runner.stop();
+      await t.close();
+    });
+
+    test('autoPrack=false leaves reliable 1xx for the application',
+        () async {
+      final t = _FakeTransport();
+      final sched = FakeScheduler();
+      final runner = TransactionalUacRunner(
+        transport: t,
+        localContact: _localContact,
+        scheduler: sched,
+        timers: _testTimers,
+      )..start();
+
+      final handle = await runner.send(_invite(), _peerEp);
+      t.receive(reliableProvisional(
+        forRequest: handle.requestBytes,
+        rseq: 1,
+        toTag: 'bob-3',
+      ));
+      await Future<void>.delayed(Duration.zero);
+
+      expect(
+        t.sent.where((s) => _parseRequest(s.bytes).method == 'PRACK'),
+        isEmpty,
+      );
+
       sched.drain();
       await runner.stop();
       await t.close();
