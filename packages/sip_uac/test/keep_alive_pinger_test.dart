@@ -22,8 +22,7 @@ final _peerEp = Endpoint(
   port: 5060,
   protocol: TransportProtocol.udp,
 );
-final _localContact =
-    NameAddr.parse('<sip:uac@127.0.0.1:5060;transport=udp>');
+final _localContact = NameAddr.parse('<sip:uac@127.0.0.1:5060;transport=udp>');
 
 class _FakeTransport implements SipTransport {
   final _incoming = StreamController<InboundSipMessage>.broadcast();
@@ -55,12 +54,14 @@ class _FakeTransport implements SipTransport {
 
   void receive(String wire, {Endpoint? from}) {
     final msg = _parser.parse(Uint8List.fromList(utf8.encode(wire)));
-    _incoming.add(InboundSipMessage(
-      message: msg,
-      source: from ?? _peerEp,
-      local: _localEp,
-      receivedAt: DateTime.now(),
-    ));
+    _incoming.add(
+      InboundSipMessage(
+        message: msg,
+        source: from ?? _peerEp,
+        local: _localEp,
+        receivedAt: DateTime.now(),
+      ),
+    );
   }
 }
 
@@ -119,8 +120,7 @@ void main() {
       await transport.close();
     });
 
-    test('emits KeepAliveAlive when probe receives a final response',
-        () async {
+    test('emits KeepAliveAlive when probe receives a final response', () async {
       final events = <KeepAliveEvent>[];
       pinger.events.listen(events.add);
       pinger.start();
@@ -138,31 +138,33 @@ void main() {
       expect(pinger.consecutiveFailures, 0);
     });
 
-    test('emits KeepAliveFailed with incrementing counter on Timer F',
-        () async {
-      final events = <KeepAliveEvent>[];
-      pinger.events.listen(events.add);
-      pinger.start();
+    test(
+      'emits KeepAliveFailed with incrementing counter on Timer F',
+      () async {
+        final events = <KeepAliveEvent>[];
+        pinger.events.listen(events.add);
+        pinger.start();
 
-      // Probe 1 — never answered.
-      ticks.add(null);
-      await _pump();
-      expect(transport.sent, hasLength(1));
-      // Drain Timer E retransmissions + Timer F (~32s for non-INVITE).
-      scheduler.advance(const Duration(seconds: 64));
-      await _pump();
-      expect(events.whereType<KeepAliveFailed>(), hasLength(1));
-      expect(events.whereType<KeepAliveFailed>().last.consecutiveFailures, 1);
-      expect(pinger.consecutiveFailures, 1);
+        // Probe 1 — never answered.
+        ticks.add(null);
+        await _pump();
+        expect(transport.sent, hasLength(1));
+        // Drain Timer E retransmissions + Timer F (~32s for non-INVITE).
+        scheduler.advance(const Duration(seconds: 64));
+        await _pump();
+        expect(events.whereType<KeepAliveFailed>(), hasLength(1));
+        expect(events.whereType<KeepAliveFailed>().last.consecutiveFailures, 1);
+        expect(pinger.consecutiveFailures, 1);
 
-      // Probe 2 — also never answered.
-      ticks.add(null);
-      await _pump();
-      scheduler.advance(const Duration(seconds: 64));
-      await _pump();
-      expect(events.whereType<KeepAliveFailed>(), hasLength(2));
-      expect(events.whereType<KeepAliveFailed>().last.consecutiveFailures, 2);
-    });
+        // Probe 2 — also never answered.
+        ticks.add(null);
+        await _pump();
+        scheduler.advance(const Duration(seconds: 64));
+        await _pump();
+        expect(events.whereType<KeepAliveFailed>(), hasLength(2));
+        expect(events.whereType<KeepAliveFailed>().last.consecutiveFailures, 2);
+      },
+    );
 
     test('successful probe resets consecutiveFailures', () async {
       final events = <KeepAliveEvent>[];

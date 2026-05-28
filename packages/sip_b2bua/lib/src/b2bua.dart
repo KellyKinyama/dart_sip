@@ -294,6 +294,8 @@ final class B2bua {
         return _bridgeUpdate(aDialog, req, isAtoB: true);
       case 'REFER':
         return _bridgeRefer(aDialog, req, isAtoB: true);
+      case 'NOTIFY':
+        return _bridgeNotify(aDialog, req, isAtoB: true);
       default:
         return UasReply.status(405, 'Method Not Allowed');
     }
@@ -335,6 +337,8 @@ final class B2bua {
         return _bridgeUpdate(bDialog, req, isAtoB: false);
       case 'REFER':
         return _bridgeRefer(bDialog, req, isAtoB: false);
+      case 'NOTIFY':
+        return _bridgeNotify(bDialog, req, isAtoB: false);
       default:
         return UasReply.status(405, 'Method Not Allowed');
     }
@@ -531,6 +535,57 @@ final class B2bua {
         return UasReply.status(code, fin.reasonPhrase);
       }
       return UasReply.status(code, fin.reasonPhrase);
+    } catch (e, st) {
+      onError?.call(e, st);
+      return UasReply.status(500, 'Server Internal Error');
+    }
+  }
+
+  /// Bridge a mid-dialog NOTIFY (RFC 6665 §8.1.2 / RFC 3515 §2.4.4).
+  /// The implicit subscription that REFER creates rides the same
+  /// dialog, so the NOTIFY arrives in-dialog on whichever leg is
+  /// acting as notifier. We forward `Event`, `Subscription-State`
+  /// and (when present) `Subscription-Expires`, plus body and
+  /// Content-Type (typically `message/sipfrag`), to the peer leg.
+  /// Missing `Event` or `Subscription-State` is rejected locally.
+  Future<UasReply> _bridgeNotify(
+    Dialog localDialog,
+    SipRequest req, {
+    required bool isAtoB,
+  }) async {
+    final route = _resolvePeer(localDialog.id, isAtoB: isAtoB);
+    if (route == null) {
+      return UasReply.status(481, 'Call/Transaction Does Not Exist');
+    }
+    final event = req.firstHeader('event')?.value();
+    if (event == null || event.isEmpty) {
+      return UasReply.status(400, 'Missing Event');
+    }
+    final subState = req.firstHeader('subscription-state')?.value();
+    if (subState == null || subState.isEmpty) {
+      return UasReply.status(400, 'Missing Subscription-State');
+    }
+    final extra = <MapEntry<String, String>>[
+      MapEntry('Event', event),
+      MapEntry('Subscription-State', subState),
+    ];
+    final subExpires = req.firstHeader('subscription-expires')?.value();
+    if (subExpires != null) {
+      extra.add(MapEntry('Subscription-Expires', subExpires));
+    }
+    try {
+      final fin = await _sendInDialogNonInvite(
+        transport: route.transport,
+        manager: route.manager,
+        dialog: route.dialog,
+        localContact: route.localContact,
+        destination: route.destination,
+        method: 'NOTIFY',
+        body: req.bodyBytes(),
+        contentType: req.firstHeader('content-type')?.value().trim(),
+        extraHeaders: extra,
+      );
+      return UasReply.status(fin.statusCode, fin.reasonPhrase);
     } catch (e, st) {
       onError?.call(e, st);
       return UasReply.status(500, 'Server Internal Error');

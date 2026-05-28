@@ -273,6 +273,43 @@ String _bLegByeFromCallee(
       'Content-Length: 0\r\n\r\n';
 }
 
+/// Build a callee-initiated in-dialog request on the B-leg dialog.
+/// Mirror of [_aLegInDialogFor200] for the B side: the From/To are
+/// swapped relative to the original B-leg INVITE so the request
+/// appears to come from the callee.
+String _bLegInDialogFromCallee(
+  String method,
+  SipRequest bInvite, {
+  required String calleeTag,
+  required String branch,
+  required int cseq,
+  String body = '',
+  String? contentType,
+  List<MapEntry<String, String>> extraHeaders = const [],
+}) {
+  final origFrom = bInvite.firstHeader('from')!.value();
+  final origTo = bInvite.firstHeader('to')!.value();
+  final origContact = bInvite.firstHeader('contact')!.value();
+  final callId = bInvite.callId!;
+  final uri = origContact.replaceAll(RegExp(r'^<|>$'), '');
+  final ct = contentType == null ? '' : 'Content-Type: $contentType\r\n';
+  final extra = StringBuffer();
+  for (final h in extraHeaders) {
+    extra.write('${h.key}: ${h.value}\r\n');
+  }
+  final bodyBytes = utf8.encode(body);
+  return '$method $uri SIP/2.0\r\n'
+      'Via: SIP/2.0/UDP 192.0.2.20:5060;branch=$branch\r\n'
+      'Max-Forwards: 70\r\n'
+      'From: $origTo;tag=$calleeTag\r\n'
+      'To: $origFrom\r\n'
+      'Call-ID: $callId\r\n'
+      'Contact: <sip:bob@192.0.2.20:5060>\r\n'
+      'CSeq: $cseq $method\r\n'
+      '$extra'
+      '${ct}Content-Length: ${bodyBytes.length}\r\n\r\n$body';
+}
+
 void main() {
   group('B2bua', () {
     late _FakeTransport aT;
@@ -979,6 +1016,119 @@ void main() {
             (r) => r.parseCSeq().method == 'REFER',
           );
       expect(aRefer400.statusCode, 400);
+    });
+
+    test('relays B-leg NOTIFY (refer sipfrag) to A-leg', () async {
+      b2bua = B2bua(
+        aTransport: aT,
+        bTransport: bT,
+        aLocalContact: _aContact,
+        bLocalContact: _bContact,
+        routeInvite: (_) async => B2buaRoute(
+          destination: _bPeerEp,
+          requestUri: SipUri.parse('sip:bob@192.0.2.20:5060'),
+          to: NameAddr.parse('<sip:bob@192.0.2.20:5060>'),
+        ),
+      );
+      await b2bua.start();
+
+      aT.receive(_aLegInvite());
+      await _pump();
+      final bInvite = _parser.parse(bT.sent.single.bytes) as SipRequest;
+      bT.receive(_build200ForBLegInvite(bInvite, toTag: 'bob-tag'));
+      await _pump();
+
+      final aSentBefore = aT.sent.length;
+
+      // Callee sends a NOTIFY into the established dialog carrying a
+      // sipfrag, as it would after accepting a REFER (RFC 3515 §2.4.4).
+      const sipfrag = 'SIP/2.0 200 OK\r\n';
+      bT.receive(_bLegInDialogFromCallee(
+        'NOTIFY',
+        bInvite,
+        calleeTag: 'bob-tag',
+        branch: 'z9hG4bK-b-notif-1',
+        cseq: 1,
+        body: sipfrag,
+        contentType: 'message/sipfrag;version=2.0',
+        extraHeaders: const [
+          MapEntry('Event', 'refer'),
+          MapEntry('Subscription-State', 'terminated;reason=noresource'),
+        ],
+      ));
+      await _pump();
+
+      final aNotify = aT.sent
+          .skip(aSentBefore)
+          .map((m) => _parser.parse(m.bytes))
+          .whereType<SipRequest>()
+          .firstWhere((r) => r.method == 'NOTIFY');
+      expect(aNotify.callId, 'a-call-1',
+          reason: 'NOTIFY rides the established A-leg dialog');
+      expect(aNotify.firstHeader('event')?.value(), 'refer');
+      expect(
+        aNotify.firstHeader('subscription-state')?.value(),
+        'terminated;reason=noresource',
+      );
+      expect(utf8.decode(aNotify.bodyBytes()), sipfrag);
+      expect(
+        aNotify.firstHeader('content-type')?.value(),
+        'message/sipfrag;version=2.0',
+      );
+    });
+
+    test('rejects B-leg NOTIFY without Event header with 400', () async {
+      b2bua = B2bua(
+        aTransport: aT,
+        bTransport: bT,
+        aLocalContact: _aContact,
+        bLocalContact: _bContact,
+        routeInvite: (_) async => B2buaRoute(
+          destination: _bPeerEp,
+          requestUri: SipUri.parse('sip:bob@192.0.2.20:5060'),
+          to: NameAddr.parse('<sip:bob@192.0.2.20:5060>'),
+        ),
+      );
+      await b2bua.start();
+
+      aT.receive(_aLegInvite());
+      await _pump();
+      final bInvite = _parser.parse(bT.sent.single.bytes) as SipRequest;
+      bT.receive(_build200ForBLegInvite(bInvite, toTag: 'bob-tag'));
+      await _pump();
+
+      final aSentBefore = aT.sent.length;
+      final bSentBefore = bT.sent.length;
+
+      bT.receive(_bLegInDialogFromCallee(
+        'NOTIFY',
+        bInvite,
+        calleeTag: 'bob-tag',
+        branch: 'z9hG4bK-b-notif-bad',
+        cseq: 1,
+        extraHeaders: const [
+          MapEntry('Subscription-State', 'active'),
+        ],
+      ));
+      await _pump();
+
+      // No NOTIFY forwarded to the A leg.
+      final aNewNotify = aT.sent
+          .skip(aSentBefore)
+          .map((m) => _parser.parse(m.bytes))
+          .whereType<SipRequest>()
+          .where((r) => r.method == 'NOTIFY');
+      expect(aNewNotify, isEmpty);
+
+      // B leg sees 400 for its NOTIFY.
+      final bNotify400 = bT.sent
+          .skip(bSentBefore)
+          .map((m) => _parser.parse(m.bytes))
+          .whereType<SipResponse>()
+          .firstWhere(
+            (r) => r.parseCSeq().method == 'NOTIFY',
+          );
+      expect(bNotify400.statusCode, 400);
     });
   });
 }

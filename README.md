@@ -370,9 +370,18 @@ dart test
   against a `FakeScheduler`. Policy-free by design: the caller
   decides when to declare the flow dead and re-register.
   3 new tests (254 across the workspace). ✅
-- **Phase 27+** — Implicit-subscription NOTIFY relay for REFER,
-  outbound flow recovery on keep-alive death, TLS-side B2BUA
-  bridging. Pending.
+- **Phase 27** — Implicit-subscription NOTIFY relay in
+  `sip_b2bua` (RFC 6665 §8 / RFC 3515 §2.4.4). Both in-dialog
+  dispatchers now route `NOTIFY` through a new `_bridgeNotify`
+  that forwards `Event`, `Subscription-State`, and (when
+  present) `Subscription-Expires` to the peer leg, plus body
+  and Content-Type (typically `message/sipfrag`). Missing
+  `Event` or `Subscription-State` is rejected locally with
+  `400`. This closes the end-to-end REFER story: the referee
+  side's progress NOTIFYs now reach the referrer side
+  unchanged. 2 new tests (256 across the workspace). ✅
+- **Phase 28+** — Outbound flow recovery on keep-alive death,
+  REGISTER persistence, TLS-side B2BUA bridging. Pending.
 
 Try the OPTIONS responder:
 
