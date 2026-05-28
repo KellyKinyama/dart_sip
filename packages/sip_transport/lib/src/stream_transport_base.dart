@@ -94,6 +94,20 @@ abstract base class StreamSipTransportBase implements SipTransport {
   /// Live connection count (test / introspection helper).
   int get activeConnections => _conns.length;
 
+  /// Tear down the pooled outbound connection (if any) to [dest]. The next
+  /// [send] to that endpoint will dial a fresh socket. Intended for
+  /// keep-alive driven flow recovery (RFC 5626 §4.4.1) when the existing
+  /// connection is presumed dead but the OS has not yet noticed.
+  ///
+  /// Returns true if a pooled entry was actually dropped.
+  bool dropConnection(Endpoint dest) {
+    final key = _key(dest);
+    final conn = _conns.remove(key);
+    if (conn == null) return false;
+    conn.dispose();
+    return true;
+  }
+
   @override
   Future<void> start() async {
     if (_started) throw StateError('transport already started');

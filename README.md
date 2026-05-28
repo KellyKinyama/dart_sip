@@ -422,9 +422,19 @@ dart test
   persistent backend; multi-process / clustered backends
   remain out of scope. 6 new tests (270 across the
   workspace). ✅
-- **Phase 32+** — Outbound flow recovery on keep-alive
-  death, REGISTER persistence, TLS-side B2BUA bridging.
-  Pending.
+- **Phase 32** — Outbound flow recovery on keep-alive death
+  (RFC 5626 §4.4.1). `StreamSipTransportBase` now exposes
+  `dropConnection(Endpoint)` to tear down a presumed-dead
+  pooled TCP/TLS connection so the next outbound send
+  dials a fresh socket. A new `OutboundFlowRecovery` glue
+  class in `sip_uac` listens to a `KeepAlivePinger`'s
+  events and fires a user-supplied recovery callback once
+  on reaching N consecutive failures; the recovery is
+  re-armed only after a subsequent successful probe, so a
+  dead flow cannot trigger a reconnect storm. 5 new tests
+  (275 across the workspace). ✅
+- **Phase 33+** — TLS-side B2BUA integration test, registrar
+  example wired to `JsonFileLocationService`. Pending.
 
 Try the OPTIONS responder:
 

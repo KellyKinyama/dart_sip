@@ -152,6 +152,40 @@ void main() {
         throwsA(isA<SocketException>()),
       );
     });
+
+    test('dropConnection tears the pooled outbound entry down', () async {
+      server.incoming.listen((_) {});
+      await client.send(
+        utf8.encode(_buildOptions(
+          toPort: server.localEndpoint.port,
+          fromPort: client.localEndpoint.port,
+        )),
+        server.localEndpoint,
+      );
+      // Let the send settle so the pool entry is registered.
+      final deadline = DateTime.now().add(const Duration(seconds: 2));
+      while (client.activeConnections == 0 &&
+          DateTime.now().isBefore(deadline)) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      expect(client.activeConnections, 1);
+
+      expect(client.dropConnection(server.localEndpoint), isTrue);
+      expect(client.activeConnections, 0);
+      expect(client.dropConnection(server.localEndpoint), isFalse,
+          reason: 'no pooled entry remains');
+
+      // Next send re-dials.
+      await client.send(
+        utf8.encode(_buildOptions(
+          toPort: server.localEndpoint.port,
+          fromPort: client.localEndpoint.port,
+          callId: 'after-drop',
+        )),
+        server.localEndpoint,
+      );
+      expect(client.activeConnections, 1);
+    });
   });
 }
 
