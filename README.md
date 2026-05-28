@@ -449,9 +449,19 @@ dart test
   on-disk store materialised, then re-opens the file in a
   fresh service and recovers the same binding. 1 new test
   (277 across the workspace). ✅
-- **Phase 35+** — UAC convenience wiring for
-  `KeepAlivePinger` + `OutboundFlowRecovery`, WS/WSS
-  loopback B2BUA test. Pending.
+- **Phase 35** — UAC convenience wiring: new
+  `ManagedKeepAliveFlow` bundles `KeepAlivePinger` +
+  `OutboundFlowRecovery` + the
+  `transport.dropConnection(destination)` action behind a
+  single `.start()` / `.stop()` lifecycle. Typed against
+  `StreamSipTransportBase` so wiring it to UDP is a
+  compile error. Exposes `flowDrops`, plus the underlying
+  `pinger` and `recovery` for callers who want the
+  per-event stream. 1 new test driven over a real
+  loopback `TcpSipTransport` + silent peer + FakeScheduler
+  Timer F (278 across the workspace). ✅
+- **Phase 36+** — WS/WSS loopback B2BUA test, digest auth
+  on the registrar example. Pending.
 
 Try the OPTIONS responder:
 
