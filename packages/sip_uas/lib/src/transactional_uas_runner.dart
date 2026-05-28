@@ -44,24 +44,28 @@ final class TransactionalUasRunner {
     this.onError,
     String Function()? localTagGenerator,
     Random? random,
-  })  : _scheduler = scheduler,
-        _timers = timers,
-        _rng = random ?? Random.secure(),
-        _localTagGenerator = localTagGenerator ??
-            _defaultTagGenerator(random ?? Random.secure()),
-        manager = transactionManager ??
-            TransactionManager(
-              scheduler: scheduler,
-              timers: timers,
-              send: (bytes, dest) {
-                transport.send(bytes, dest).catchError((Object e, StackTrace st) {
-                  // Async transport failures are surfaced via onError if
-                  // wired; otherwise swallowed (Timer G/H/J will still
-                  // bound the server tx lifetime).
-                  // (See TransactionalUacRunner for the same pattern.)
-                });
-              },
-            );
+  }) : _scheduler = scheduler,
+       _timers = timers,
+       _rng = random ?? Random.secure(),
+       _localTagGenerator =
+           localTagGenerator ?? _defaultTagGenerator(random ?? Random.secure()),
+       manager =
+           transactionManager ??
+           TransactionManager(
+             scheduler: scheduler,
+             timers: timers,
+             send: (bytes, dest) {
+               transport.send(bytes, dest).catchError((
+                 Object e,
+                 StackTrace st,
+               ) {
+                 // Async transport failures are surfaced via onError if
+                 // wired; otherwise swallowed (Timer G/H/J will still
+                 // bound the server tx lifetime).
+                 // (See TransactionalUacRunner for the same pattern.)
+               });
+             },
+           );
 
   final SipTransport transport;
   final DialogStore dialogStore;
@@ -85,8 +89,8 @@ final class TransactionalUasRunner {
 
   // Per-INVITE-server-tx subscription so we can clean up on
   // termination.
-  final Map<TransactionKey, StreamSubscription<TransactionEvent>>
-      _serverSubs = {};
+  final Map<TransactionKey, StreamSubscription<TransactionEvent>> _serverSubs =
+      {};
 
   // Per-INVITE-server-tx dialog (used to route the in-transaction
   // ACK on a 2xx — there isn't one — but more importantly to invoke
@@ -169,16 +173,11 @@ final class TransactionalUasRunner {
     final toTag = to.tag;
     final fromTag = from.tag;
     if (toTag != null && toTag.isNotEmpty && fromTag != null) {
-      final id = DialogId(
-        callId: callId,
-        localTag: toTag,
-        remoteTag: fromTag,
-      );
+      final id = DialogId(callId: callId, localTag: toTag, remoteTag: fromTag);
       // PRACK on an early dialog (RFC 3262): the dialog is not yet
       // in dialogStore but is tracked in _reliableByDialog. Look
       // there before falling back to the persistent store.
-      final dialog =
-          dialogStore.get(id) ?? _reliableByDialog[id]?.dialog;
+      final dialog = dialogStore.get(id) ?? _reliableByDialog[id]?.dialog;
       if (dialog == null) {
         if (req.method == 'ACK') return;
         await _replyOutOfDialog(
@@ -253,9 +252,7 @@ final class TransactionalUasRunner {
         : await handler(dialog, inbound);
     await _replyViaServerTx(inbound, reply, dialog: dialog);
 
-    if (method == 'BYE' &&
-        reply is UasStatusReply &&
-        reply.isSuccess) {
+    if (method == 'BYE' && reply is UasStatusReply && reply.isSuccess) {
       dialog.terminate();
       dialogStore.remove(dialog.id);
     }
@@ -277,7 +274,8 @@ final class TransactionalUasRunner {
       dialog = Dialog.uasFromRequest(
         req,
         localTag: localTag,
-        secure: inbound.source.protocol == TransportProtocol.tls ||
+        secure:
+            inbound.source.protocol == TransportProtocol.tls ||
             inbound.source.protocol == TransportProtocol.wss,
       );
     } on ArgumentError {
@@ -319,10 +317,7 @@ final class TransactionalUasRunner {
 
   // ---------------- response routing ----------------
 
-  Future<void> _replyOutOfDialog(
-    InboundSipMessage inbound,
-    UasReply reply,
-  ) =>
+  Future<void> _replyOutOfDialog(InboundSipMessage inbound, UasReply reply) =>
       _replyViaServerTx(inbound, reply);
 
   Future<void> _replyViaServerTx(
@@ -452,10 +447,7 @@ final class TransactionalUasRunner {
       await transport.send(bytes, inbound.source);
     }
 
-    final pending = _ReliablePending(
-      bytes: bytes,
-      dest: inbound.source,
-    );
+    final pending = _ReliablePending(bytes: bytes, dest: inbound.source);
     state.pending[rseq] = pending;
     _armRetransmit(state, rseq, pending, _timers.t1);
     pending.timeoutTask = _scheduler.schedule(_timers.sixtyFourT1, () {
@@ -485,8 +477,7 @@ final class TransactionalUasRunner {
     final extra = <MapEntry<String, String>>[
       ...reply.extraHeaders.where(
         (h) =>
-            h.key.toLowerCase() != 'require' &&
-            h.key.toLowerCase() != 'rseq',
+            h.key.toLowerCase() != 'require' && h.key.toLowerCase() != 'rseq',
       ),
       const MapEntry('Require', '100rel'),
       MapEntry('RSeq', '$rseq'),
@@ -510,9 +501,10 @@ final class TransactionalUasRunner {
     pending.task = _scheduler.schedule(delay, () {
       // Already PRACKed, timed out, or torn down.
       if (state.pending[rseq] != pending) return;
-      transport
-          .send(pending.bytes, pending.dest)
-          .catchError((Object e, StackTrace st) {
+      transport.send(pending.bytes, pending.dest).catchError((
+        Object e,
+        StackTrace st,
+      ) {
         onError?.call(e, st);
       });
       var next = delay * 2;
@@ -588,10 +580,7 @@ final class _EarlyReliable {
 }
 
 final class _ReliablePending {
-  _ReliablePending({
-    required this.bytes,
-    required this.dest,
-  });
+  _ReliablePending({required this.bytes, required this.dest});
 
   final Uint8List bytes;
   final Endpoint dest;

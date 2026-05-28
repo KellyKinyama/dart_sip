@@ -24,8 +24,7 @@ final _peerEp = Endpoint(
   port: 5060,
   protocol: TransportProtocol.udp,
 );
-final _localContact =
-    NameAddr.parse('<sip:uas@127.0.0.1:5060;transport=udp>');
+final _localContact = NameAddr.parse('<sip:uas@127.0.0.1:5060;transport=udp>');
 
 class _FakeTransport implements SipTransport {
   final _incoming = StreamController<InboundSipMessage>.broadcast();
@@ -53,12 +52,14 @@ class _FakeTransport implements SipTransport {
 
   void receive(String wire, {Endpoint? from}) {
     final msg = _parser.parse(Uint8List.fromList(utf8.encode(wire)));
-    _incoming.add(InboundSipMessage(
-      message: msg,
-      source: from ?? _peerEp,
-      local: _localEp,
-      receivedAt: DateTime.now(),
-    ));
+    _incoming.add(
+      InboundSipMessage(
+        message: msg,
+        source: from ?? _peerEp,
+        local: _localEp,
+        receivedAt: DateTime.now(),
+      ),
+    );
   }
 }
 
@@ -102,10 +103,7 @@ String _ackToNon2xx({
     'CSeq: 1 ACK\r\n'
     'Content-Length: 0\r\n\r\n';
 
-String _ackTo2xx({
-  required String callId,
-  required String toTag,
-}) =>
+String _ackTo2xx({required String callId, required String toTag}) =>
     'ACK sip:bob@127.0.0.1:5060 SIP/2.0\r\n'
     'Via: SIP/2.0/UDP 192.0.2.10:5060;branch=z9hG4bK-ack-fresh\r\n'
     'Max-Forwards: 70\r\n'
@@ -126,24 +124,22 @@ TransactionalUasRunner _make(
   UasAckHandler? onAck,
   UasNonDialogHandler? onNonDialog,
   String localTag = 'uas-tag',
-}) =>
-    TransactionalUasRunner(
-      transport: t,
-      dialogStore: store,
-      localContact: _localContact,
-      scheduler: sched,
-      timers: _testTimers,
-      localTagGenerator: () => localTag,
-      onInvite: onInvite,
-      onInDialogRequest: onInDialog,
-      onAck: onAck,
-      onNonDialogRequest: onNonDialog,
-    );
+}) => TransactionalUasRunner(
+  transport: t,
+  dialogStore: store,
+  localContact: _localContact,
+  scheduler: sched,
+  timers: _testTimers,
+  localTagGenerator: () => localTag,
+  onInvite: onInvite,
+  onInDialogRequest: onInDialog,
+  onAck: onAck,
+  onNonDialogRequest: onNonDialog,
+);
 
 void main() {
   group('TransactionalUasRunner — non-INVITE', () {
-    test('OPTIONS dispatched to handler; reply goes via server tx',
-        () async {
+    test('OPTIONS dispatched to handler; reply goes via server tx', () async {
       final t = _FakeTransport();
       final sched = FakeScheduler();
       final store = InMemoryDialogStore();
@@ -167,8 +163,7 @@ void main() {
       await t.close();
     });
 
-    test('OPTIONS retransmission is absorbed (handler runs once)',
-        () async {
+    test('OPTIONS retransmission is absorbed (handler runs once)', () async {
       final t = _FakeTransport();
       final sched = FakeScheduler();
       final store = InMemoryDialogStore();
@@ -216,39 +211,41 @@ void main() {
   });
 
   group('TransactionalUasRunner — INVITE', () {
-    test('INVITE → 200; server tx terminates on 2xx; 2xx ACK dispatched',
-        () async {
-      final t = _FakeTransport();
-      final sched = FakeScheduler();
-      final store = InMemoryDialogStore();
-      Dialog? ackDialog;
-      final r = _make(
-        t,
-        store: store,
-        sched: sched,
-        onInvite: (_, __) async => UasReply.status(200, 'OK'),
-        onAck: (d, _) {
-          ackDialog = d;
-        },
-      );
-      await r.start();
-      t.receive(_invite());
-      await Future<void>.delayed(Duration.zero);
-      await Future<void>.delayed(Duration.zero);
-      expect(_parseResp(t.sent.single.bytes).statusCode, 200);
-      // §17.1.1.2 — INVITE server tx terminates on 2xx.
-      expect(r.activeServerTxCount, 0);
+    test(
+      'INVITE → 200; server tx terminates on 2xx; 2xx ACK dispatched',
+      () async {
+        final t = _FakeTransport();
+        final sched = FakeScheduler();
+        final store = InMemoryDialogStore();
+        Dialog? ackDialog;
+        final r = _make(
+          t,
+          store: store,
+          sched: sched,
+          onInvite: (_, __) async => UasReply.status(200, 'OK'),
+          onAck: (d, _) {
+            ackDialog = d;
+          },
+        );
+        await r.start();
+        t.receive(_invite());
+        await Future<void>.delayed(Duration.zero);
+        await Future<void>.delayed(Duration.zero);
+        expect(_parseResp(t.sent.single.bytes).statusCode, 200);
+        // §17.1.1.2 — INVITE server tx terminates on 2xx.
+        expect(r.activeServerTxCount, 0);
 
-      // End-to-end 2xx ACK arrives with a fresh branch.
-      t.receive(_ackTo2xx(callId: 'call-1', toTag: 'uas-tag'));
-      await Future<void>.delayed(Duration.zero);
-      await Future<void>.delayed(Duration.zero);
-      expect(ackDialog, isNotNull);
-      expect(ackDialog!.state, DialogState.confirmed);
-      sched.drain();
-      await r.stop();
-      await t.close();
-    });
+        // End-to-end 2xx ACK arrives with a fresh branch.
+        t.receive(_ackTo2xx(callId: 'call-1', toTag: 'uas-tag'));
+        await Future<void>.delayed(Duration.zero);
+        await Future<void>.delayed(Duration.zero);
+        expect(ackDialog, isNotNull);
+        expect(ackDialog!.state, DialogState.confirmed);
+        sched.drain();
+        await r.stop();
+        await t.close();
+      },
+    );
 
     test('INVITE → 486; FSM auto-retransmits non-2xx until ACK', () async {
       final t = _FakeTransport();
@@ -271,11 +268,9 @@ void main() {
       expect(t.sent, hasLength(2));
       // ACK to the non-2xx with the same branch should be absorbed
       // by the INVITE server tx, moving it to Confirmed.
-      t.receive(_ackToNon2xx(
-        branch: 'z9hG4bK-inv',
-        callId: 'call-1',
-        toTag: 'uas-tag',
-      ));
+      t.receive(
+        _ackToNon2xx(branch: 'z9hG4bK-inv', callId: 'call-1', toTag: 'uas-tag'),
+      );
       await Future<void>.delayed(Duration.zero);
       await Future<void>.delayed(Duration.zero);
       // After Timer I expires (= T4) the tx terminates.
@@ -312,29 +307,33 @@ void main() {
       await t.close();
     });
 
-    test('Timer H (missing ACK) terminates dangling early dialog state',
-        () async {
-      final t = _FakeTransport();
-      final sched = FakeScheduler();
-      final store = InMemoryDialogStore();
-      final r = _make(
-        t,
-        store: store,
-        sched: sched,
-        onInvite: (_, __) async => UasReply.status(486, 'Busy Here'),
-      );
-      await r.start();
-      t.receive(_invite());
-      await Future<void>.delayed(Duration.zero);
-      await Future<void>.delayed(Duration.zero);
-      // Advance past 64*T1 with no ACK → Timer H fires.
-      sched.advance(_testTimers.sixtyFourT1 + const Duration(milliseconds: 1));
-      sched.drain();
-      expect(r.activeServerTxCount, 0);
-      expect(store.all, isEmpty);
-      await r.stop();
-      await t.close();
-    });
+    test(
+      'Timer H (missing ACK) terminates dangling early dialog state',
+      () async {
+        final t = _FakeTransport();
+        final sched = FakeScheduler();
+        final store = InMemoryDialogStore();
+        final r = _make(
+          t,
+          store: store,
+          sched: sched,
+          onInvite: (_, __) async => UasReply.status(486, 'Busy Here'),
+        );
+        await r.start();
+        t.receive(_invite());
+        await Future<void>.delayed(Duration.zero);
+        await Future<void>.delayed(Duration.zero);
+        // Advance past 64*T1 with no ACK → Timer H fires.
+        sched.advance(
+          _testTimers.sixtyFourT1 + const Duration(milliseconds: 1),
+        );
+        sched.drain();
+        expect(r.activeServerTxCount, 0);
+        expect(store.all, isEmpty);
+        await r.stop();
+        await t.close();
+      },
+    );
 
     test('in-dialog BYE → 200; dialog terminated and removed', () async {
       final t = _FakeTransport();
@@ -397,63 +396,64 @@ void main() {
         'RAck: $rseq $inviteCseq INVITE\r\n'
         'Content-Length: 0\r\n\r\n';
 
-    test('reliable 1xx is sent with Require/RSeq; PRACK completes future',
-        () async {
-      final t = _FakeTransport();
-      final sched = FakeScheduler();
-      final store = InMemoryDialogStore();
-      var ackedOk = false;
-      final r = _make(
-        t,
-        store: store,
-        sched: sched,
-        onInvite: (inbound, ctx) async {
-          await ctx.sendReliableProvisional(UasReply.ringing());
-          ackedOk = true;
-          return UasReply.ok(contact: _localContact);
-        },
-      );
-      await r.start();
-      t.receive(_invite());
-      await Future<void>.delayed(Duration.zero);
-      await Future<void>.delayed(Duration.zero);
+    test(
+      'reliable 1xx is sent with Require/RSeq; PRACK completes future',
+      () async {
+        final t = _FakeTransport();
+        final sched = FakeScheduler();
+        final store = InMemoryDialogStore();
+        var ackedOk = false;
+        final r = _make(
+          t,
+          store: store,
+          sched: sched,
+          onInvite: (inbound, ctx) async {
+            await ctx.sendReliableProvisional(UasReply.ringing());
+            ackedOk = true;
+            return UasReply.ok(contact: _localContact);
+          },
+        );
+        await r.start();
+        t.receive(_invite());
+        await Future<void>.delayed(Duration.zero);
+        await Future<void>.delayed(Duration.zero);
 
-      // The reliable 1xx should have been sent.
-      final ringing = t.sent
-          .map((s) => _parseResp(s.bytes))
-          .firstWhere((m) => m.statusCode == 180);
-      expect(ringing.firstHeader('require')?.value(), '100rel');
-      final rseq = int.parse(ringing.firstHeader('rseq')!.value().trim());
-      expect(rseq, greaterThan(0));
-      expect(ackedOk, isFalse);
+        // The reliable 1xx should have been sent.
+        final ringing = t.sent
+            .map((s) => _parseResp(s.bytes))
+            .firstWhere((m) => m.statusCode == 180);
+        expect(ringing.firstHeader('require')?.value(), '100rel');
+        final rseq = int.parse(ringing.firstHeader('rseq')!.value().trim());
+        expect(rseq, greaterThan(0));
+        expect(ackedOk, isFalse);
 
-      // PRACK the reliable 1xx.
-      t.receive(prack(
-        callId: 'call-1',
-        toTag: 'uas-tag',
-        rseq: rseq,
-        inviteCseq: 1,
-      ));
-      await Future<void>.delayed(Duration.zero);
-      await Future<void>.delayed(Duration.zero);
+        // PRACK the reliable 1xx.
+        t.receive(
+          prack(callId: 'call-1', toTag: 'uas-tag', rseq: rseq, inviteCseq: 1),
+        );
+        await Future<void>.delayed(Duration.zero);
+        await Future<void>.delayed(Duration.zero);
 
-      // PRACK ACK'd with 200 and INVITE handler completed with 200.
-      final prackOk = t.sent
-          .map((s) => _parseResp(s.bytes))
-          .firstWhere((m) =>
-              m.statusCode == 200 && m.parseCSeq().method == 'PRACK');
-      expect(prackOk.statusCode, 200);
-      final inviteOk = t.sent
-          .map((s) => _parseResp(s.bytes))
-          .firstWhere((m) =>
-              m.statusCode == 200 && m.parseCSeq().method == 'INVITE');
-      expect(inviteOk.statusCode, 200);
-      expect(ackedOk, isTrue);
+        // PRACK ACK'd with 200 and INVITE handler completed with 200.
+        final prackOk = t.sent
+            .map((s) => _parseResp(s.bytes))
+            .firstWhere(
+              (m) => m.statusCode == 200 && m.parseCSeq().method == 'PRACK',
+            );
+        expect(prackOk.statusCode, 200);
+        final inviteOk = t.sent
+            .map((s) => _parseResp(s.bytes))
+            .firstWhere(
+              (m) => m.statusCode == 200 && m.parseCSeq().method == 'INVITE',
+            );
+        expect(inviteOk.statusCode, 200);
+        expect(ackedOk, isTrue);
 
-      sched.drain();
-      await r.stop();
-      await t.close();
-    });
+        sched.drain();
+        await r.stop();
+        await t.close();
+      },
+    );
 
     test('reliable 1xx retransmits on T1 backoff until PRACK', () async {
       final t = _FakeTransport();
@@ -473,9 +473,8 @@ void main() {
       await Future<void>.delayed(Duration.zero);
       await Future<void>.delayed(Duration.zero);
 
-      int countRinging() => t.sent
-          .where((s) => _parseResp(s.bytes).statusCode == 180)
-          .length;
+      int countRinging() =>
+          t.sent.where((s) => _parseResp(s.bytes).statusCode == 180).length;
       expect(countRinging(), 1);
 
       // T1 → first retransmit.
@@ -492,12 +491,9 @@ void main() {
         t.sent.firstWhere((s) => _parseResp(s.bytes).statusCode == 180).bytes,
       );
       final rseq = int.parse(ringing.firstHeader('rseq')!.value().trim());
-      t.receive(prack(
-        callId: 'call-1',
-        toTag: 'uas-tag',
-        rseq: rseq,
-        inviteCseq: 1,
-      ));
+      t.receive(
+        prack(callId: 'call-1', toTag: 'uas-tag', rseq: rseq, inviteCseq: 1),
+      );
       await Future<void>.delayed(Duration.zero);
       await Future<void>.delayed(Duration.zero);
 
@@ -511,8 +507,7 @@ void main() {
       await t.close();
     });
 
-    test('no PRACK within 64*T1 → handler awaits a TimeoutException',
-        () async {
+    test('no PRACK within 64*T1 → handler awaits a TimeoutException', () async {
       final t = _FakeTransport();
       final sched = FakeScheduler();
       final store = InMemoryDialogStore();
@@ -566,12 +561,9 @@ void main() {
       await Future<void>.delayed(Duration.zero);
 
       // PRACK with a bogus RSeq.
-      t.receive(prack(
-        callId: 'call-1',
-        toTag: 'uas-tag',
-        rseq: 999999,
-        inviteCseq: 1,
-      ));
+      t.receive(
+        prack(callId: 'call-1', toTag: 'uas-tag', rseq: 999999, inviteCseq: 1),
+      );
       await Future<void>.delayed(Duration.zero);
       await Future<void>.delayed(Duration.zero);
 

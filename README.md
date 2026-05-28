@@ -402,7 +402,16 @@ dart test
   fails with `TimeoutException` so the handler can clean up
   and return a final response. 4 new tests (263 across the
   workspace). ✅
-- **Phase 30+** — Outbound flow recovery on keep-alive
+- **Phase 30** — TCP loopback B2BUA integration test
+  (`packages/sip_b2bua/test/b2bua_tcp_loopback_test.dart`).
+  Spins up four real `TcpSipTransport` sockets on
+  `127.0.0.1:0` — caller, B2BUA A-side, B2BUA B-side,
+  callee — and walks an INVITE / 200 / ACK / BYE / 200
+  exchange end-to-end across the bridge. Validates that
+  bridging, stream framing, and the dialog plumbing all
+  hold together over a connection-oriented transport.
+  1 new test (264 across the workspace). ✅
+- **Phase 31+** — Outbound flow recovery on keep-alive
   death, REGISTER persistence, TLS-side B2BUA bridging.
   Pending.
 

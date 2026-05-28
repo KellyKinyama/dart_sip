@@ -20,8 +20,8 @@ final class UasInviteContext {
     required this.dialog,
     required Future<void> Function(UasReply) sendProvisional,
     Future<void> Function(UasReply)? sendReliable,
-  })  : _send = sendProvisional,
-        _sendReliable = sendReliable;
+  }) : _send = sendProvisional,
+       _sendReliable = sendReliable;
 
   /// The early [Dialog] the runner constructed for this INVITE.
   /// Mutations (target refresh, etc.) are visible to subsequent
@@ -74,28 +74,24 @@ final class UasInviteContext {
 
 /// Signature for the INVITE handler. The runner has already minted a
 /// local tag and constructed a (still early) [Dialog] for the request.
-typedef UasInviteHandler = FutureOr<UasReply> Function(
-  InboundSipMessage inbound,
-  UasInviteContext ctx,
-);
+typedef UasInviteHandler =
+    FutureOr<UasReply> Function(
+      InboundSipMessage inbound,
+      UasInviteContext ctx,
+    );
 
 /// Signature for an in-dialog request handler (BYE / INFO / MESSAGE /
 /// UPDATE / re-INVITE …). The runner has already located the matching
 /// [Dialog] and validated the CSeq.
-typedef UasInDialogHandler = FutureOr<UasReply> Function(
-  Dialog dialog,
-  InboundSipMessage inbound,
-);
+typedef UasInDialogHandler =
+    FutureOr<UasReply> Function(Dialog dialog, InboundSipMessage inbound);
 
 /// Signature for non-dialog requests (OPTIONS, REGISTER bridge, …)
 /// that arrive on the transport.
-typedef UasNonDialogHandler = FutureOr<UasReply> Function(
-  InboundSipMessage inbound,
-);
+typedef UasNonDialogHandler =
+    FutureOr<UasReply> Function(InboundSipMessage inbound);
 
 /// Signature for ACK on a 2xx INVITE (RFC 3261 §17.2.1 — end-to-end,
 /// no response). Optional.
-typedef UasAckHandler = FutureOr<void> Function(
-  Dialog dialog,
-  InboundSipMessage inbound,
-);
+typedef UasAckHandler =
+    FutureOr<void> Function(Dialog dialog, InboundSipMessage inbound);
