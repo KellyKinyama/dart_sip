@@ -357,8 +357,22 @@ dart test
   `400`. The implicit `NOTIFY` subscription is intentionally
   left to the endpoints end-to-end. 2 new tests (251 across
   the workspace). ✅
-- **Phase 26+** — Implicit-subscription NOTIFY relay, SIP
-  OPTIONS keep-alive (RFC 5626), TCP / TLS transport. Pending.
+- **Phase 26** — OPTIONS keep-alive in `sip_uac` (RFC 5626
+  §4.4.1 / §4.4.2). New `KeepAlivePinger` periodically issues
+  an OPTIONS probe through a `TransactionalUacRunner` so every
+  probe rides a managed non-INVITE client transaction — Timer E
+  retransmissions, Timer F timeout, and transport-send failures
+  all surface uniformly. Exposes `Stream<KeepAliveEvent>` with
+  `KeepAliveAlive(SipResponse)` / `KeepAliveFailed(error,
+  consecutiveFailures)`, and a `consecutiveFailures` getter
+  that resets on every successful probe. Tick source is
+  injectable so tests can drive probes deterministically
+  against a `FakeScheduler`. Policy-free by design: the caller
+  decides when to declare the flow dead and re-register.
+  3 new tests (254 across the workspace). ✅
+- **Phase 27+** — Implicit-subscription NOTIFY relay for REFER,
+  outbound flow recovery on keep-alive death, TLS-side B2BUA
+  bridging. Pending.
 
 Try the OPTIONS responder:
 
