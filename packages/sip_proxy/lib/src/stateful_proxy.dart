@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -67,6 +68,8 @@ final class StatefulProxy {
     NextHopResolver? resolveRequestUri,
     ForkTargetResolver? resolveTargets,
     ForkingMode forkingMode = ForkingMode.parallel,
+    bool followRedirects = false,
+    int maxRedirects = 5,
     Duration timerC = const Duration(minutes: 3),
     void Function(String reason, InboundSipMessage message)? onDrop,
   }) : _defaultMaxForwards = defaultMaxForwards,
@@ -75,6 +78,8 @@ final class StatefulProxy {
        _resolveRequestUri = resolveRequestUri ?? _defaultResolver,
        _resolveTargets = resolveTargets,
        _forkingMode = forkingMode,
+       _followRedirects = followRedirects,
+       _maxRedirects = maxRedirects,
        _timerC = timerC,
        _onDrop = onDrop;
 
@@ -89,6 +94,8 @@ final class StatefulProxy {
   final NextHopResolver _resolveRequestUri;
   final ForkTargetResolver? _resolveTargets;
   final ForkingMode _forkingMode;
+  final bool _followRedirects;
+  final int _maxRedirects;
   final Duration _timerC;
   final void Function(String, InboundSipMessage)? _onDrop;
 
@@ -732,15 +739,19 @@ final class StatefulProxy {
       effective,
       inbound.source,
     );
+    final topVia = effective.parseVias().first;
+    final baseBranch = _computeBranch(effective, topVia);
+    final branchMf = mf - 1;
     final ctx = _ForkContext(
       serverTx: serverTx,
       upstreamRequest: effective,
       mode: _forkingMode,
+      baseBranch: baseBranch,
+      baseMaxForwards: branchMf,
+      followRedirects: _followRedirects,
+      maxRedirects: _maxRedirects,
     );
     _forkCtxByServerKey[serverTx.key] = ctx;
-
-    final topVia = effective.parseVias().first;
-    final baseBranch = _computeBranch(effective, topVia);
 
     // Build wire form for every destination up-front so per-branch
     // parse failures are surfaced before we start any client tx.
@@ -750,27 +761,13 @@ final class StatefulProxy {
       final perBranch = destinations.length == 1
           ? baseBranch
           : '$baseBranch.f$i';
-      final builder = SipWireBuilder.from(effective)
-        ..prependHeader('via', _viaLine(perBranch))
-        ..replaceFirstHeader('max-forwards', (mf - 1).toString());
-      if (_recordRoute && _shouldRecordRoute(effective.method)) {
-        builder.prependHeader('record-route', _recordRouteValue());
-      }
-      final outBytes = builder.build();
-      final SipRequest outReq;
-      try {
-        outReq = _parser.parse(outBytes) as SipRequest;
-      } on SipParseError {
-        // Skip this branch.
-        continue;
-      }
-      prepared.add(
-        _PendingBranch(
-          destination: dest,
-          outboundInvite: outReq,
-          outBytes: outBytes,
-        ),
+      final p = _buildBranch(
+        sourceReq: effective,
+        destination: dest,
+        branchTag: perBranch,
+        maxForwards: branchMf,
       );
+      if (p != null) prepared.add(p);
     }
 
     if (prepared.isEmpty) {
@@ -811,6 +808,43 @@ final class StatefulProxy {
     );
     clientTx.start();
     return clientTx;
+  }
+
+  /// Construct an outbound INVITE branch (Via prepended, Max-Forwards
+  /// rewritten, optional Record-Route, optional Request-URI override
+  /// for 3xx redirect recursion). Returns `null` if the resulting
+  /// bytes don't reparse.
+  _PendingBranch? _buildBranch({
+    required SipRequest sourceReq,
+    required Endpoint destination,
+    required String branchTag,
+    required int maxForwards,
+    String? requestUriOverride,
+  }) {
+    final builder = SipWireBuilder.from(sourceReq);
+    if (requestUriOverride != null) {
+      builder.setStartLine(
+        '${sourceReq.method} $requestUriOverride SIP/2.0',
+      );
+    }
+    builder
+      ..prependHeader('via', _viaLine(branchTag))
+      ..replaceFirstHeader('max-forwards', maxForwards.toString());
+    if (_recordRoute && _shouldRecordRoute(sourceReq.method)) {
+      builder.prependHeader('record-route', _recordRouteValue());
+    }
+    final outBytes = builder.build();
+    final SipRequest outReq;
+    try {
+      outReq = _parser.parse(outBytes) as SipRequest;
+    } on SipParseError {
+      return null;
+    }
+    return _PendingBranch(
+      destination: destination,
+      outboundInvite: outReq,
+      outBytes: outBytes,
+    );
   }
 
   void _subscribeBranch(
@@ -894,7 +928,20 @@ final class StatefulProxy {
         }
         return;
       }
+      // 3xx redirect — try to recurse against Contact targets.
+      if (r.statusCode >= 300 &&
+          r.statusCode < 400 &&
+          ctx.followRedirects &&
+          !ctx.committed &&
+          !ctx.cancelledFromUpstream) {
+        unawaited(_handleRedirectOrFallback(ctx, verdict));
+        return;
+      }
     }
+    _accumulateAndMaybeAdvance(ctx, verdict);
+  }
+
+  void _accumulateAndMaybeAdvance(_ForkContext ctx, _Verdict verdict) {
     // 3xx-5xx (real) or 408/503 (synthetic) — accumulate for best-of.
     ctx.verdicts.add(verdict);
     // Serial forking: advance to the next queued target rather than
@@ -910,6 +957,137 @@ final class StatefulProxy {
     if (!ctx.committed && _allBranchesFinalized(ctx)) {
       _commitBest(ctx);
     }
+  }
+
+  Future<void> _handleRedirectOrFallback(
+    _ForkContext ctx,
+    _ResponseVerdict verdict,
+  ) async {
+    final added = await _expandRedirect(ctx, verdict.response);
+    if (added) return;
+    _accumulateAndMaybeAdvance(ctx, verdict);
+  }
+
+  Future<bool> _expandRedirect(_ForkContext ctx, SipResponse r) async {
+    if (ctx.redirectHops >= ctx.maxRedirects) return false;
+    final nextMf = ctx.baseMaxForwards - ctx.redirectHops - 1;
+    if (nextMf <= 0) return false;
+
+    final contacts = <_ContactCandidate>[];
+    for (final h in r.headersOf('contact')) {
+      contacts.addAll(_parseContactHeader(h.value()));
+    }
+    if (contacts.isEmpty) return false;
+    contacts.sort((a, b) => b.q.compareTo(a.q));
+
+    ctx.redirectHops += 1;
+    final hop = ctx.redirectHops;
+
+    final newBranches = <_PendingBranch>[];
+    for (var i = 0; i < contacts.length; i++) {
+      final c = contacts[i];
+      final List<Endpoint> dests;
+      try {
+        dests = await _resolveTargets!(c.uri);
+      } on Exception {
+        continue;
+      }
+      if (dests.isEmpty) continue;
+      for (var j = 0; j < dests.length; j++) {
+        final tag = '${ctx.baseBranch}.r$hop.c$i.d$j';
+        final pending = _buildBranch(
+          sourceReq: ctx.upstreamRequest,
+          destination: dests[j],
+          branchTag: tag,
+          maxForwards: nextMf,
+          requestUriOverride: c.rawUri,
+        );
+        if (pending != null) newBranches.add(pending);
+      }
+    }
+    if (newBranches.isEmpty) return false;
+    if (ctx.committed || ctx.cancelledFromUpstream) return false;
+
+    if (ctx.mode == ForkingMode.parallel) {
+      for (final p in newBranches) {
+        _launchBranch(ctx, p);
+      }
+    } else {
+      // Serial: redirect targets jump to the head of the queue.
+      ctx.pending.insertAll(0, newBranches);
+      // The branch we recursed on already finalised; if nothing else
+      // is in flight, start the next one immediately.
+      if (_allBranchesFinalized(ctx) && ctx.pending.isNotEmpty) {
+        _launchBranch(ctx, ctx.pending.removeAt(0));
+      }
+    }
+    return true;
+  }
+
+  // ---------------- Contact parsing (§20.10) ----------------
+
+  List<_ContactCandidate> _parseContactHeader(String raw) {
+    final out = <_ContactCandidate>[];
+    for (final segment in _splitTopLevelCommas(raw)) {
+      final c = _parseSingleContact(segment.trim());
+      if (c != null) out.add(c);
+    }
+    return out;
+  }
+
+  _ContactCandidate? _parseSingleContact(String s) {
+    if (s.isEmpty) return null;
+    String uri;
+    String rest;
+    final lt = s.indexOf('<');
+    if (lt >= 0) {
+      final gt = s.indexOf('>', lt + 1);
+      if (gt < 0) return null;
+      uri = s.substring(lt + 1, gt);
+      rest = s.substring(gt + 1);
+    } else {
+      final semi = s.indexOf(';');
+      uri = (semi >= 0 ? s.substring(0, semi) : s).trim();
+      rest = semi >= 0 ? s.substring(semi) : '';
+    }
+    if (!(uri.startsWith('sip:') || uri.startsWith('sips:'))) return null;
+    final SipUri parsed;
+    try {
+      parsed = SipUri.parse(uri);
+    } on SipParseError {
+      return null;
+    }
+    var q = 1.0;
+    for (final p in rest.split(';')) {
+      final eq = p.indexOf('=');
+      if (eq < 0) continue;
+      final name = p.substring(0, eq).trim().toLowerCase();
+      final value = p.substring(eq + 1).trim();
+      if (name == 'q') {
+        q = double.tryParse(value) ?? 1.0;
+      }
+    }
+    return _ContactCandidate(uri: parsed, rawUri: uri, q: q);
+  }
+
+  Iterable<String> _splitTopLevelCommas(String s) sync* {
+    var depth = 0;
+    var inQuote = false;
+    var start = 0;
+    for (var i = 0; i < s.length; i++) {
+      final ch = s[i];
+      if (ch == '"' && (i == 0 || s[i - 1] != r'\')) {
+        inQuote = !inQuote;
+      }
+      if (inQuote) continue;
+      if (ch == '<') depth++;
+      if (ch == '>') depth--;
+      if (ch == ',' && depth == 0) {
+        yield s.substring(start, i);
+        start = i + 1;
+      }
+    }
+    yield s.substring(start);
   }
 
   bool _allBranchesFinalized(_ForkContext ctx) =>
@@ -1023,17 +1201,26 @@ class _ForkContext {
     required this.serverTx,
     required this.upstreamRequest,
     required this.mode,
+    required this.baseBranch,
+    required this.baseMaxForwards,
+    required this.followRedirects,
+    required this.maxRedirects,
   });
 
   final ServerTransaction serverTx;
   final SipRequest upstreamRequest;
   final ForkingMode mode;
+  final String baseBranch;
+  final int baseMaxForwards;
+  final bool followRedirects;
+  final int maxRedirects;
   final Map<ClientTransaction, _BranchState> branches =
       <ClientTransaction, _BranchState>{};
   final List<_PendingBranch> pending = <_PendingBranch>[];
   final List<_Verdict> verdicts = <_Verdict>[];
   bool committed = false;
   bool cancelledFromUpstream = false;
+  int redirectHops = 0;
 }
 
 class _PendingBranch {
@@ -1071,4 +1258,15 @@ final class _LocalVerdict extends _Verdict {
   const _LocalVerdict(this.code, this.reason);
   final int code;
   final String reason;
+}
+
+class _ContactCandidate {
+  _ContactCandidate({
+    required this.uri,
+    required this.rawUri,
+    required this.q,
+  });
+  final SipUri uri;
+  final String rawUri;
+  final double q;
 }

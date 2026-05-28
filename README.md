@@ -230,8 +230,19 @@ dart test
   drop the rest of the queue; upstream CANCEL also drops the queue
   and cancels the current branch. 3 new tests (225 across the
   workspace). ✅
-- **Phase 16+** — B2BUA glue, 3xx redirect recursion, hardening.
-  Pending.
+- **Phase 16** — `sip_proxy` 3xx redirect recursion. New ctor flags
+  `followRedirects` (off by default) and `maxRedirects` (default 5).
+  When a fork branch returns a 3xx, the proxy parses every `Contact:`
+  header (top-level-comma split, q-value sorted), runs each contact
+  URI through the same `ForkTargetResolver`, and spawns fresh
+  branches with the contact URI as the new Request-URI. Per-hop
+  Max-Forwards decrement and a per-context hop counter prevent
+  loops; on cap the highest-quality 3xx falls through as the best
+  response. Parallel mode launches all redirect targets at once;
+  serial mode pushes them to the head of the queue (highest q
+  first). 3 new tests (228 across the workspace). ✅
+- **Phase 17+** — B2BUA glue, hardening (fuzz/property tests,
+  loopback integration). Pending.
 
 Try the OPTIONS responder:
 
