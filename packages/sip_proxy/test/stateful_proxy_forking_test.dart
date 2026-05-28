@@ -205,6 +205,119 @@ void main() {
       expect(perTarget[uasC], 1);
     });
 
+    test('401 aggregation merges WWW-Authenticate from every 401 branch',
+        () async {
+      final proxy = forkingProxy(targets: [uasA, uasB]);
+      await proxy.handleInbound(
+        inbound(_invite(branch: 'z9hG4bK-uac-fork-auth1'), uacEp),
+      );
+      final fwdA = parser.parse(
+        sent.firstWhere((s) => s.destination == uasA).bytes,
+      ) as SipRequest;
+      final fwdB = parser.parse(
+        sent.firstWhere((s) => s.destination == uasB).bytes,
+      ) as SipRequest;
+      sent.clear();
+
+      await proxy.handleInbound(
+        inbound(
+          _response(fwdA, 401, 'Unauthorized', toTag: 'a', extraHeaders: {
+            'WWW-Authenticate': ['Digest realm="A", nonce="n-a"'],
+          }),
+          uasA,
+        ),
+      );
+      await proxy.handleInbound(
+        inbound(
+          _response(fwdB, 401, 'Unauthorized', toTag: 'b', extraHeaders: {
+            'WWW-Authenticate': ['Digest realm="B", nonce="n-b"'],
+          }),
+          uasB,
+        ),
+      );
+
+      final relayed = sent
+          .where((s) => s.destination == uacEp && _isResponse(s.bytes))
+          .toList();
+      expect(relayed, hasLength(1));
+      final resp = parser.parse(relayed.single.bytes) as SipResponse;
+      expect(resp.statusCode, 401);
+      final auths = resp
+          .headersOf('www-authenticate')
+          .map((h) => h.value())
+          .toList();
+      expect(auths, hasLength(2));
+      expect(auths.any((v) => v.contains('realm="A"')), isTrue);
+      expect(auths.any((v) => v.contains('realm="B"')), isTrue);
+    });
+
+    test('401 aggregation also pulls Proxy-Authenticate from 407 branches',
+        () async {
+      final proxy = forkingProxy(targets: [uasA, uasB, uasC]);
+      await proxy.handleInbound(
+        inbound(_invite(branch: 'z9hG4bK-uac-fork-auth2'), uacEp),
+      );
+      final fwdA = parser.parse(
+        sent.firstWhere((s) => s.destination == uasA).bytes,
+      ) as SipRequest;
+      final fwdB = parser.parse(
+        sent.firstWhere((s) => s.destination == uasB).bytes,
+      ) as SipRequest;
+      final fwdC = parser.parse(
+        sent.firstWhere((s) => s.destination == uasC).bytes,
+      ) as SipRequest;
+      sent.clear();
+
+      await proxy.handleInbound(
+        inbound(
+          _response(fwdA, 401, 'Unauthorized', toTag: 'a', extraHeaders: {
+            'WWW-Authenticate': ['Digest realm="home", nonce="n-home"'],
+          }),
+          uasA,
+        ),
+      );
+      await proxy.handleInbound(
+        inbound(
+          _response(fwdB, 407, 'Proxy Authentication Required',
+              toTag: 'b', extraHeaders: {
+            'Proxy-Authenticate': ['Digest realm="edge", nonce="n-edge"'],
+          }),
+          uasB,
+        ),
+      );
+      // A non-auth 4xx — must NOT contribute any auth headers and must
+      // not override the 401 winner.
+      await proxy.handleInbound(
+        inbound(
+          _response(fwdC, 404, 'Not Found', toTag: 'c', extraHeaders: {
+            'WWW-Authenticate': ['Digest realm="poison"'],
+          }),
+          uasC,
+        ),
+      );
+
+      final relayed = sent
+          .where((s) => s.destination == uacEp && _isResponse(s.bytes))
+          .toList();
+      expect(relayed, hasLength(1));
+      final resp = parser.parse(relayed.single.bytes) as SipResponse;
+      expect(resp.statusCode, 401, reason: '401 < 404 < 407 by code');
+      final www = resp
+          .headersOf('www-authenticate')
+          .map((h) => h.value())
+          .toList();
+      final proxy407 = resp
+          .headersOf('proxy-authenticate')
+          .map((h) => h.value())
+          .toList();
+      expect(www, hasLength(1));
+      expect(www.single, contains('realm="home"'));
+      expect(proxy407, hasLength(1));
+      expect(proxy407.single, contains('realm="edge"'));
+      expect(www.any((v) => v.contains('poison')), isFalse,
+          reason: 'non-401/407 responses must not contribute');
+    });
+
     test('Timer C fires a CANCEL when a branch produces no final', () async {
       final proxy = forkingProxy(
         targets: [uasA],
@@ -286,6 +399,7 @@ String _response(
   int status,
   String reason, {
   required String toTag,
+  Map<String, List<String>> extraHeaders = const {},
 }) {
   final viaLines = StringBuffer();
   for (final h in req.headersOf('via')) {
@@ -293,12 +407,19 @@ String _response(
   }
   final toValue = req.firstHeader('to')!.value();
   final toFinal = toValue.contains(';tag=') ? toValue : '$toValue;tag=$toTag';
+  final extras = StringBuffer();
+  extraHeaders.forEach((name, values) {
+    for (final v in values) {
+      extras.write('$name: $v\r\n');
+    }
+  });
   return 'SIP/2.0 $status $reason\r\n'
       '$viaLines'
       'From: ${req.firstHeader('from')!.value()}\r\n'
       'To: $toFinal\r\n'
       'Call-ID: ${req.callId}\r\n'
       'CSeq: ${req.firstHeader('cseq')!.value()}\r\n'
+      '$extras'
       'Content-Length: 0\r\n'
       '\r\n';
 }

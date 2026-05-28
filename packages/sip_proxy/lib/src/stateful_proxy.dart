@@ -508,6 +508,45 @@ final class StatefulProxy {
     serverTx.sendResponse(relayed, bytes);
   }
 
+  /// RFC 3261 §16.7 step 7: when the forwarded response is a 401 or
+  /// 407, merge every WWW-Authenticate and Proxy-Authenticate header
+  /// from all 401/407 responses received in this context.
+  void _relayAggregatedAuth(
+    ServerTransaction serverTx,
+    SipResponse best,
+    Iterable<SipResponse> allResponses,
+  ) {
+    if (serverTx.isTerminated) return;
+    final wwwAuths = <String>[];
+    final proxyAuths = <String>[];
+    for (final r in allResponses) {
+      if (r.statusCode != 401 && r.statusCode != 407) continue;
+      for (final h in r.headersOf('www-authenticate')) {
+        wwwAuths.add(h.value());
+      }
+      for (final h in r.headersOf('proxy-authenticate')) {
+        proxyAuths.add(h.value());
+      }
+    }
+    final builder = SipWireBuilder.from(best)..removeFirstHeader('via');
+    while (builder.removeFirstHeader('www-authenticate')) {}
+    while (builder.removeFirstHeader('proxy-authenticate')) {}
+    for (final v in wwwAuths) {
+      builder.appendHeader('www-authenticate', v);
+    }
+    for (final v in proxyAuths) {
+      builder.appendHeader('proxy-authenticate', v);
+    }
+    final bytes = builder.build();
+    final SipResponse relayed;
+    try {
+      relayed = _parser.parse(bytes) as SipResponse;
+    } on SipParseError {
+      return;
+    }
+    serverTx.sendResponse(relayed, bytes);
+  }
+
   // ---------------- locally-generated responses ----------------
 
   /// Generate a response on the server tx (so retransmissions are
@@ -849,7 +888,18 @@ final class StatefulProxy {
         if (priA != priB) return priA.compareTo(priB);
         return a.response.statusCode.compareTo(b.response.statusCode);
       });
-      _relayResponse(ctx.serverTx, responses.first.response);
+      final best = responses.first.response;
+      if (best.statusCode == 401 || best.statusCode == 407) {
+        // §16.7 step 7: aggregate WWW-Authenticate / Proxy-Authenticate
+        // from every 401/407 response in this context.
+        _relayAggregatedAuth(
+          ctx.serverTx,
+          best,
+          responses.map((v) => v.response),
+        );
+      } else {
+        _relayResponse(ctx.serverTx, best);
+      }
       return;
     }
     // Only synthetic verdicts — pick lowest code (408 beats 503).

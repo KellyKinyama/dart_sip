@@ -215,8 +215,15 @@ dart test
   sends CANCEL if a branch goes silent. `ForkAction` added to the
   stateless `Router` action set for symmetry. 6 new tests
   (220 across the workspace). ✅
-- **Phase 14+** — B2BUA glue, 3xx redirect recursion / serial
-  forking, 401/407 challenge aggregation, hardening. Pending.
+- **Phase 14** — `sip_proxy` 401/407 challenge aggregation
+  (RFC 3261 §16.7 step 7). When the best response selected by the
+  forking aggregator is a 401 or 407, every `WWW-Authenticate` and
+  `Proxy-Authenticate` header from every 401/407 response received
+  in this response context is merged into the forwarded final.
+  Non-401/407 responses contribute nothing. 2 new tests
+  (222 across the workspace). ✅
+- **Phase 15+** — B2BUA glue, 3xx redirect recursion / serial
+  forking, hardening. Pending.
 
 Try the OPTIONS responder:
 
