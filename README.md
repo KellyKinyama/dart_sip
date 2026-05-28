@@ -460,8 +460,14 @@ dart test
   per-event stream. 1 new test driven over a real
   loopback `TcpSipTransport` + silent peer + FakeScheduler
   Timer F (278 across the workspace). ✅
-- **Phase 36+** — WS/WSS loopback B2BUA test, digest auth
-  on the registrar example. Pending.
+- **Phase 36** — WS loopback B2BUA integration test:
+  same end-to-end INVITE / 200 / ACK / BYE / 200 shape as
+  the Phase 30 (TCP) and Phase 33 (TLS) tests but over
+  `WsSipTransport`, closing the per-transport B2BUA
+  integration matrix for the connection-oriented protocols.
+  1 new test (279 across the workspace). ✅
+- **Phase 37+** — Digest auth on the registrar example,
+  UAS-side `ManagedKeepAliveFlow` symmetry. Pending.
 
 Try the OPTIONS responder:
 
