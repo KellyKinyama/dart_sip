@@ -9,6 +9,7 @@ export 'src/stream_framer.dart';
 export 'src/stream_transport_base.dart';
 export 'src/tcp_transport.dart';
 export 'src/tls_transport.dart';
+export 'src/cert_watcher.dart';
 export 'src/transport.dart';
 export 'src/transport_error.dart';
 export 'src/udp_transport.dart';

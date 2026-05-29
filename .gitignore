@@ -5,6 +5,8 @@ pubspec.lock
 **/.dart_tool/
 **/pubspec.lock
 **/benchmark/*.exe
+bench-*.json
+benchmark-results.json
 .idea/
 .vscode/
 *.iml

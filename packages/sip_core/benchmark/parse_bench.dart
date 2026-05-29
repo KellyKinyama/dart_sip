@@ -1,8 +1,16 @@
+// Parser throughput benchmark. Measures `SipParser.parse` on a
+// realistic INVITE (multi-Via, SDP body) so future regressions in
+// the parser core are caught at PR time.
+//
+// Run directly:    dart run benchmark/parse_bench.dart
+// Run all benches: dart run tool/bench/run_all.dart (from workspace root)
+
 import 'dart:convert';
 import 'dart:typed_data';
 
-import 'package:benchmark_harness/benchmark_harness.dart';
 import 'package:sip_core/sip_core.dart';
+
+import '../../../tool/bench/harness.dart';
 
 Uint8List _buildInvite() {
   const sdp =
@@ -43,34 +51,18 @@ Uint8List _buildInvite() {
   return out;
 }
 
-final Uint8List _invite = _buildInvite();
-
-final class ParseWireBench extends BenchmarkBase {
-  ParseWireBench() : super('SipParser.parse (~1KB INVITE, wire only)');
-  static const _p = SipParser();
-  @override
-  void run() {
-    _p.parse(_invite);
-  }
-}
-
-final class ParseAndTypedBench extends BenchmarkBase {
-  ParseAndTypedBench()
-    : super('SipParser.parse + Via/From/To/CSeq/Contact (~1KB INVITE)');
-  static const _p = SipParser();
-  @override
-  void run() {
-    final msg = _p.parse(_invite);
+void main() {
+  final invite = _buildInvite();
+  const parser = SipParser();
+  Bench.run('sip_core', 'SipParser.parse INVITE+SDP', () {
+    parser.parse(invite);
+  });
+  Bench.run('sip_core', 'parse + Via/From/To/CSeq/Contact', () {
+    final msg = parser.parse(invite);
     msg.parseVias();
     msg.parseFrom();
     msg.parseTo();
     msg.parseCSeq();
     msg.parseContacts();
-  }
-}
-
-void main() {
-  print('Message size: ${_invite.length} bytes\n');
-  ParseWireBench().report();
-  ParseAndTypedBench().report();
+  });
 }

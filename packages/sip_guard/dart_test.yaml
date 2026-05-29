@@ -1,0 +1,14 @@
+tags:
+  unit:
+  fsm-property:
+    timeout: 2x
+  fuzz:
+    timeout: 4x
+  loopback:
+    timeout: 2x
+  interop:
+    timeout: 4x
+  soak:
+    timeout: none
+  perf:
+    timeout: 2x

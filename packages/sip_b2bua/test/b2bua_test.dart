@@ -405,6 +405,75 @@ void main() {
       },
     );
 
+    test(
+      'invokes bodyRewriter for A-offer and B-answer SDP and forwards rewritten bodies',
+      () async {
+        final calls = <(B2buaBodyPhase, String, String)>[];
+        b2bua = B2bua(
+          aTransport: aT,
+          bTransport: bT,
+          aLocalContact: _aContact,
+          bLocalContact: _bContact,
+          routeInvite: (_) async => B2buaRoute(
+            destination: _bPeerEp,
+            requestUri: SipUri.parse('sip:bob@192.0.2.20:5060'),
+            to: NameAddr.parse('<sip:bob@192.0.2.20:5060>'),
+          ),
+          bodyRewriter: (body, ct, callId, phase) async {
+            calls.add((phase, ct, utf8.decode(body)));
+            // Append a marker so we can prove the rewritten body is
+            // the one that gets forwarded.
+            return Uint8List.fromList(
+              utf8.encode('${utf8.decode(body)};rewritten=$phase'),
+            );
+          },
+        );
+        await b2bua.start();
+
+        const sdp = 'v=0\r\no=alice 1 1 IN IP4 192.0.2.10\r\n';
+        aT.receive(_aLegInvite(body: sdp, contentType: 'application/sdp'));
+        await _pump();
+
+        // Verify the B-leg INVITE carried the rewritten body.
+        final bInvite = bT.sent
+            .map((m) => _parser.parse(m.bytes))
+            .whereType<SipRequest>()
+            .firstWhere((r) => r.method == 'INVITE');
+        expect(
+          utf8.decode(bInvite.bodyBytes()),
+          contains('rewritten=B2buaBodyPhase.aOfferToB'),
+        );
+
+        // Now the callee answers.
+        const answerSdp = 'v=0\r\no=bob 2 2 IN IP4 192.0.2.20\r\n';
+        bT.receive(
+          _build200ForBLegInvite(
+            bInvite,
+            toTag: 'bob-tag',
+            body: answerSdp,
+            contentType: 'application/sdp',
+          ),
+        );
+        await _pump();
+
+        final aFinal = aT.sent
+            .map((m) => _parser.parse(m.bytes))
+            .whereType<SipResponse>()
+            .firstWhere((r) => r.statusCode == 200);
+        expect(
+          utf8.decode(aFinal.bodyBytes()),
+          contains('rewritten=B2buaBodyPhase.bAnswerToA'),
+        );
+
+        // Hook was invoked exactly twice with the expected phases.
+        expect(calls.map((e) => e.$1), [
+          B2buaBodyPhase.aOfferToB,
+          B2buaBodyPhase.bAnswerToA,
+        ]);
+        expect(calls.every((e) => e.$2 == 'application/sdp'), isTrue);
+      },
+    );
+
     test('mirrors B-leg non-2xx final (486 Busy) onto the A-leg', () async {
       b2bua = B2bua(
         aTransport: aT,
@@ -916,16 +985,18 @@ void main() {
       final bSentBefore = bT.sent.length;
       final aSentBefore = aT.sent.length;
 
-      aT.receive(_aLegInDialogFor200(
-        'REFER',
-        aLeg200,
-        branch: 'z9hG4bK-a-ref-1',
-        cseq: 2,
-        extraHeaders: const [
-          MapEntry('Refer-To', '<sip:carol@example.com>'),
-          MapEntry('Referred-By', '<sip:alice@example.com>'),
-        ],
-      ));
+      aT.receive(
+        _aLegInDialogFor200(
+          'REFER',
+          aLeg200,
+          branch: 'z9hG4bK-a-ref-1',
+          cseq: 2,
+          extraHeaders: const [
+            MapEntry('Refer-To', '<sip:carol@example.com>'),
+            MapEntry('Referred-By', '<sip:alice@example.com>'),
+          ],
+        ),
+      );
       await _pump();
 
       final bRefer = bT.sent
@@ -933,8 +1004,11 @@ void main() {
           .map((m) => _parser.parse(m.bytes))
           .whereType<SipRequest>()
           .firstWhere((r) => r.method == 'REFER');
-      expect(bRefer.callId, bInvite.callId,
-          reason: 'REFER rides the established B-leg dialog');
+      expect(
+        bRefer.callId,
+        bInvite.callId,
+        reason: 'REFER rides the established B-leg dialog',
+      );
       expect(
         bRefer.firstHeader('refer-to')?.value(),
         '<sip:carol@example.com>',
@@ -945,21 +1019,21 @@ void main() {
         '<sip:alice@example.com>',
       );
 
-      bT.receive(_build200ForBLegRequest(
-        bRefer,
-        toTag: 'bob-tag',
-        status: 202,
-        reason: 'Accepted',
-      ));
+      bT.receive(
+        _build200ForBLegRequest(
+          bRefer,
+          toTag: 'bob-tag',
+          status: 202,
+          reason: 'Accepted',
+        ),
+      );
       await _pump();
 
       final aRefer202 = aT.sent
           .skip(aSentBefore)
           .map((m) => _parser.parse(m.bytes))
           .whereType<SipResponse>()
-          .firstWhere(
-            (r) => r.parseCSeq().method == 'REFER',
-          );
+          .firstWhere((r) => r.parseCSeq().method == 'REFER');
       expect(aRefer202.statusCode, 202);
       expect(aRefer202.reasonPhrase, 'Accepted');
     });
@@ -991,12 +1065,14 @@ void main() {
       final bSentBefore = bT.sent.length;
       final aSentBefore = aT.sent.length;
 
-      aT.receive(_aLegInDialogFor200(
-        'REFER',
-        aLeg200,
-        branch: 'z9hG4bK-a-ref-bad',
-        cseq: 2,
-      ));
+      aT.receive(
+        _aLegInDialogFor200(
+          'REFER',
+          aLeg200,
+          branch: 'z9hG4bK-a-ref-bad',
+          cseq: 2,
+        ),
+      );
       await _pump();
 
       // No REFER forwarded to the B leg.
@@ -1012,9 +1088,7 @@ void main() {
           .skip(aSentBefore)
           .map((m) => _parser.parse(m.bytes))
           .whereType<SipResponse>()
-          .firstWhere(
-            (r) => r.parseCSeq().method == 'REFER',
-          );
+          .firstWhere((r) => r.parseCSeq().method == 'REFER');
       expect(aRefer400.statusCode, 400);
     });
 
@@ -1043,19 +1117,21 @@ void main() {
       // Callee sends a NOTIFY into the established dialog carrying a
       // sipfrag, as it would after accepting a REFER (RFC 3515 §2.4.4).
       const sipfrag = 'SIP/2.0 200 OK\r\n';
-      bT.receive(_bLegInDialogFromCallee(
-        'NOTIFY',
-        bInvite,
-        calleeTag: 'bob-tag',
-        branch: 'z9hG4bK-b-notif-1',
-        cseq: 1,
-        body: sipfrag,
-        contentType: 'message/sipfrag;version=2.0',
-        extraHeaders: const [
-          MapEntry('Event', 'refer'),
-          MapEntry('Subscription-State', 'terminated;reason=noresource'),
-        ],
-      ));
+      bT.receive(
+        _bLegInDialogFromCallee(
+          'NOTIFY',
+          bInvite,
+          calleeTag: 'bob-tag',
+          branch: 'z9hG4bK-b-notif-1',
+          cseq: 1,
+          body: sipfrag,
+          contentType: 'message/sipfrag;version=2.0',
+          extraHeaders: const [
+            MapEntry('Event', 'refer'),
+            MapEntry('Subscription-State', 'terminated;reason=noresource'),
+          ],
+        ),
+      );
       await _pump();
 
       final aNotify = aT.sent
@@ -1063,8 +1139,11 @@ void main() {
           .map((m) => _parser.parse(m.bytes))
           .whereType<SipRequest>()
           .firstWhere((r) => r.method == 'NOTIFY');
-      expect(aNotify.callId, 'a-call-1',
-          reason: 'NOTIFY rides the established A-leg dialog');
+      expect(
+        aNotify.callId,
+        'a-call-1',
+        reason: 'NOTIFY rides the established A-leg dialog',
+      );
       expect(aNotify.firstHeader('event')?.value(), 'refer');
       expect(
         aNotify.firstHeader('subscription-state')?.value(),
@@ -1100,16 +1179,16 @@ void main() {
       final aSentBefore = aT.sent.length;
       final bSentBefore = bT.sent.length;
 
-      bT.receive(_bLegInDialogFromCallee(
-        'NOTIFY',
-        bInvite,
-        calleeTag: 'bob-tag',
-        branch: 'z9hG4bK-b-notif-bad',
-        cseq: 1,
-        extraHeaders: const [
-          MapEntry('Subscription-State', 'active'),
-        ],
-      ));
+      bT.receive(
+        _bLegInDialogFromCallee(
+          'NOTIFY',
+          bInvite,
+          calleeTag: 'bob-tag',
+          branch: 'z9hG4bK-b-notif-bad',
+          cseq: 1,
+          extraHeaders: const [MapEntry('Subscription-State', 'active')],
+        ),
+      );
       await _pump();
 
       // No NOTIFY forwarded to the A leg.
@@ -1125,9 +1204,7 @@ void main() {
           .skip(bSentBefore)
           .map((m) => _parser.parse(m.bytes))
           .whereType<SipResponse>()
-          .firstWhere(
-            (r) => r.parseCSeq().method == 'NOTIFY',
-          );
+          .firstWhere((r) => r.parseCSeq().method == 'NOTIFY');
       expect(bNotify400.statusCode, 400);
     });
   });

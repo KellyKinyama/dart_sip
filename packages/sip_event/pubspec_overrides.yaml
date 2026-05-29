@@ -1,0 +1,6 @@
+# melos_managed_dependency_overrides: sip_core,sip_auth
+dependency_overrides:
+  sip_auth:
+    path: ..\\sip_auth
+  sip_core:
+    path: ..\\sip_core

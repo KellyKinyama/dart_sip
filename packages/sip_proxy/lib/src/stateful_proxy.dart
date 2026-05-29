@@ -71,6 +71,7 @@ final class StatefulProxy {
     bool followRedirects = false,
     int maxRedirects = 5,
     Duration timerC = const Duration(minutes: 3),
+    bool stampNat = false,
     void Function(String reason, InboundSipMessage message)? onDrop,
   }) : _defaultMaxForwards = defaultMaxForwards,
        _branchPrefix = branchPrefix,
@@ -81,6 +82,7 @@ final class StatefulProxy {
        _followRedirects = followRedirects,
        _maxRedirects = maxRedirects,
        _timerC = timerC,
+       _stampNat = stampNat,
        _onDrop = onDrop;
 
   /// The Via host/port the proxy advertises for outbound forwarded
@@ -97,6 +99,7 @@ final class StatefulProxy {
   final bool _followRedirects;
   final int _maxRedirects;
   final Duration _timerC;
+  final bool _stampNat;
   final void Function(String, InboundSipMessage)? _onDrop;
 
   final SipParser _parser = const SipParser();
@@ -233,6 +236,7 @@ final class StatefulProxy {
     final builder = SipWireBuilder.from(effective)
       ..prependHeader('via', _viaLine(branch))
       ..replaceFirstHeader('max-forwards', (mf - 1).toString());
+    _maybeStampNat(builder, effective, inbound.source);
     if (_recordRoute && _shouldRecordRoute(effective.method)) {
       // Record-Route stacks just like Via — top entry is the most
       // recently added proxy.
@@ -408,11 +412,11 @@ final class StatefulProxy {
       return;
     }
     final branch = _computeBranch(effective, vias.first);
-    final outBytes =
-        (SipWireBuilder.from(effective)
-              ..prependHeader('via', _viaLine(branch))
-              ..replaceFirstHeader('max-forwards', (mf - 1).toString()))
-            .build();
+    final statelessBuilder = SipWireBuilder.from(effective)
+      ..prependHeader('via', _viaLine(branch))
+      ..replaceFirstHeader('max-forwards', (mf - 1).toString());
+    _maybeStampNat(statelessBuilder, effective, inbound.source);
+    final outBytes = statelessBuilder.build();
     transactionManager.send(outBytes, destination);
   }
 
@@ -623,6 +627,34 @@ final class StatefulProxy {
         '$hostPart:${localEndpoint.port};branch=$branch;rport';
   }
 
+  /// RFC 3581 stamping. When [_stampNat] is on, mutate the request's
+  /// top Via in place to carry `received=<src>` and (where applicable)
+  /// `rport=<srcPort>` before we prepend our own Via. Quietly no-op
+  /// when the first Via header line cannot be parsed, when the top
+  /// Via already matches the source verbatim, or when the first Via
+  /// header line contains multiple comma-separated values (we leave
+  /// the rare multi-value-first-line case to the upstream proxy that
+  /// actually needs it).
+  void _maybeStampNat(SipWireBuilder builder, SipRequest req, Endpoint source) {
+    if (!_stampNat) return;
+    final firstHeader = req.firstHeader('via');
+    if (firstHeader == null) return;
+    final List<ViaHeader> vias;
+    try {
+      vias = ViaHeader.parseAll(firstHeader.value());
+    } on SipParseError {
+      return;
+    }
+    if (vias.length != 1) return;
+    final stamped = NatRewriter.applyRportReceived(
+      vias.single,
+      sourceHost: source.address.address,
+      sourcePort: source.port,
+    );
+    if (identical(stamped, vias.single)) return;
+    builder.replaceFirstHeader('via', stamped.toString());
+  }
+
   /// RFC 3261 §16.11 deterministic branch: if the top incoming Via is
   /// already RFC-compliant we reuse its unique tail so retransmissions
   /// hash to the same outgoing branch.
@@ -766,6 +798,7 @@ final class StatefulProxy {
         destination: dest,
         branchTag: perBranch,
         maxForwards: branchMf,
+        sourceForNat: inbound.source,
       );
       if (p != null) prepared.add(p);
     }
@@ -820,16 +853,18 @@ final class StatefulProxy {
     required String branchTag,
     required int maxForwards,
     String? requestUriOverride,
+    Endpoint? sourceForNat,
   }) {
     final builder = SipWireBuilder.from(sourceReq);
     if (requestUriOverride != null) {
-      builder.setStartLine(
-        '${sourceReq.method} $requestUriOverride SIP/2.0',
-      );
+      builder.setStartLine('${sourceReq.method} $requestUriOverride SIP/2.0');
     }
     builder
       ..prependHeader('via', _viaLine(branchTag))
       ..replaceFirstHeader('max-forwards', maxForwards.toString());
+    if (sourceForNat != null) {
+      _maybeStampNat(builder, sourceReq, sourceForNat);
+    }
     if (_recordRoute && _shouldRecordRoute(sourceReq.method)) {
       builder.prependHeader('record-route', _recordRouteValue());
     }
@@ -1261,11 +1296,7 @@ final class _LocalVerdict extends _Verdict {
 }
 
 class _ContactCandidate {
-  _ContactCandidate({
-    required this.uri,
-    required this.rawUri,
-    required this.q,
-  });
+  _ContactCandidate({required this.uri, required this.rawUri, required this.q});
   final SipUri uri;
   final String rawUri;
   final double q;

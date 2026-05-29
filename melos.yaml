@@ -94,6 +94,20 @@ scripts:
     packageFilters:
       dirExists: test
 
+  # ---- Benchmark harness (see ROADMAP.md, T7 leg 1) ---------------
+  # `bench:run` produces a single JSON document; `bench:diff` reads
+  # two of them and exits 1 on >10% regression. CI is expected to
+  # run `bench:run` on main into `bench-baseline.json`, then on the
+  # PR head into `bench-current.json`, then call `bench:diff`.
+
+  bench:run:
+    description: Run every packages/*/benchmark/*_bench.dart and emit benchmark-results.json
+    run: dart run tool/bench/run_all.dart
+
+  bench:diff:
+    description: Compare two benchmark JSON files; exits 1 on >10% regression
+    run: dart run tool/bench/diff.dart
+
   # Back-compat alias.
   test:
     description: Alias for test:unit

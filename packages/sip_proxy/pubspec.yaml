@@ -8,8 +8,14 @@ environment:
 
 dependencies:
   meta: ^1.15.0
+  sip_auth:
+    path: ../sip_auth
   sip_core:
     path: ../sip_core
+  sip_guard:
+    path: ../sip_guard
+  sip_route:
+    path: ../sip_route
   sip_transaction:
     path: ../sip_transaction
   sip_transport:
@@ -17,4 +23,6 @@ dependencies:
 
 dev_dependencies:
   lints: ^5.0.0
+  sip_store:
+    path: ../sip_store
   test: ^1.25.0

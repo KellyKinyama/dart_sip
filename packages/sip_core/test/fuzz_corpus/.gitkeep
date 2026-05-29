@@ -1,0 +1,2 @@
+# Empty placeholder so the directory exists in git. Crash inputs
+# land here as `crash_<hash>.sip` + `crash_<hash>.txt`. See README.md.

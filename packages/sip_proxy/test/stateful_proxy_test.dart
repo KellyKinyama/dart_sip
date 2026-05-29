@@ -347,6 +347,65 @@ void main() {
       final resp = parser.parse(sent.single.bytes) as SipResponse;
       expect(resp.statusCode, 503);
     });
+
+    test(
+      'stampNat: stamps received= and rport= on the client Via when source disagrees',
+      () async {
+        final natProxy = StatefulProxy(
+          localEndpoint: proxyEp,
+          transactionManager: manager,
+          resolveRequestUri: (uri) async => uasEp,
+          stampNat: true,
+        );
+        // UAC sits behind NAT: advertises 10.0.0.5:5060 in its Via but
+        // the packet actually arrives from 203.0.113.7:32011.
+        final nattedSource = _ep('203.0.113.7', 32011);
+        const wire =
+            'INVITE sip:bob@uas.test:7001 SIP/2.0\r\n'
+            'Via: SIP/2.0/UDP 10.0.0.5:5060;rport;branch=z9hG4bK-nat-1\r\n'
+            'Max-Forwards: 70\r\n'
+            'To: <sip:bob@uas.test:7001>\r\n'
+            'From: <sip:alice@uac.test>;tag=a\r\n'
+            'Call-ID: c-nat-1\r\n'
+            'CSeq: 1 INVITE\r\n'
+            'Content-Length: 0\r\n'
+            '\r\n';
+        await natProxy.handleInbound(inbound(wire, nattedSource));
+
+        expect(sent, hasLength(1));
+        final fwd = parser.parse(sent.single.bytes) as SipRequest;
+        final vias = fwd.parseVias();
+        expect(vias.length, 2);
+        // Second Via (the UAC's) now carries the NAT stamp.
+        expect(vias[1].host, '10.0.0.5');
+        expect(vias[1].received, '203.0.113.7');
+        expect(vias[1].rport, 32011);
+      },
+    );
+
+    test('stampNat: no-op when stampNat is off (default)', () async {
+      final nattedSource = _ep('203.0.113.7', 32011);
+      const wire =
+          'INVITE sip:bob@uas.test:7001 SIP/2.0\r\n'
+          'Via: SIP/2.0/UDP 10.0.0.5:5060;rport;branch=z9hG4bK-nat-2\r\n'
+          'Max-Forwards: 70\r\n'
+          'To: <sip:bob@uas.test:7001>\r\n'
+          'From: <sip:alice@uac.test>;tag=a\r\n'
+          'Call-ID: c-nat-2\r\n'
+          'CSeq: 1 INVITE\r\n'
+          'Content-Length: 0\r\n'
+          '\r\n';
+      await proxy.handleInbound(inbound(wire, nattedSource));
+
+      final fwd = parser.parse(sent.single.bytes) as SipRequest;
+      final vias = fwd.parseVias();
+      expect(
+        vias[1].received,
+        isNull,
+        reason: 'default proxy must not mutate the client Via',
+      );
+      expect(vias[1].rport, isNull);
+    });
   });
 }
 

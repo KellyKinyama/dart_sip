@@ -1,0 +1,4 @@
+# melos_managed_dependency_overrides: sip_store
+dependency_overrides:
+  sip_store:
+    path: ..\\sip_store

@@ -1,7 +1,15 @@
-# melos_managed_dependency_overrides: sip_core,sip_transaction,sip_transport
+# melos_managed_dependency_overrides: sip_core,sip_transaction,sip_transport,sip_route,sip_guard,sip_store,sip_auth
 dependency_overrides:
+  sip_auth:
+    path: ..\\sip_auth
   sip_core:
     path: ..\\sip_core
+  sip_guard:
+    path: ..\\sip_guard
+  sip_route:
+    path: ..\\sip_route
+  sip_store:
+    path: ..\\sip_store
   sip_transaction:
     path: ..\\sip_transaction
   sip_transport:

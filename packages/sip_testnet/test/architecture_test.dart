@@ -193,10 +193,105 @@ void main() {
       );
     });
 
-    test('discovery: workspace contains the expected 12 packages', () {
+    // R8 and R9 are ratchet rules: a curated allowlist of files that
+    // currently bypass injected clock / scheduler primitives. The set
+    // can only shrink — adding new offenders requires editing this
+    // file in the same PR, which makes the policy visible at review
+    // time. Removing an allowlist entry whose hit no longer exists
+    // also fails the test, so the list cannot rot.
+
+    test('R8: no raw `DateTime.now()` in lib/** outside the allowlist', () {
+      _ratchet(
+        pattern: RegExp(r'\bDateTime\.now\('),
+        allowlist: _dateTimeNowAllowlist,
+        ruleName: 'R8',
+        ruleHint:
+            'Wall-clock access in business logic must go through an '
+            'injected `Clock` (see sip_transaction/clock.dart) so '
+            'tests can advance time deterministically.',
+      );
+    });
+
+    test('R9: no raw `Timer(` / `Timer.periodic(` in lib/** outside the '
+        'allowlist', () {
+      _ratchet(
+        pattern: RegExp(r'\bTimer(\.periodic)?\('),
+        allowlist: _timerAllowlist,
+        ruleName: 'R9',
+        ruleHint:
+            'Scheduling in business logic must go through the '
+            '`Scheduler` injected from sip_transaction so tests can '
+            'fire timers synchronously without real wall-clock waits.',
+      );
+    });
+
+    test('discovery: workspace contains the expected 19 packages', () {
       // This test is informational — if it fails, update the count
       // along with the new package addition.
-      expect(_allPackages().length, 12, reason: _allPackages().join(', '));
+      expect(_allPackages().length, 19, reason: _allPackages().join(', '));
     });
   });
+}
+
+/// Files allowed to call `DateTime.now()` directly. Most are boundary
+/// adapters (sockets stamping arrival time, journal compaction picking
+/// a temp-file suffix) or the `Clock` implementation itself.
+const _dateTimeNowAllowlist = <String>{
+  'sip_obs/lib/src/hep3.dart',
+  'sip_route/lib/src/engine_holder.dart',
+  'sip_route/lib/src/script_hot_loader.dart',
+  'sip_store/lib/src/journaled_store.dart',
+  'sip_testnet/lib/src/transport.dart',
+  'sip_transaction/lib/src/clock.dart',
+  'sip_transport/lib/src/cert_watcher.dart',
+  'sip_transport/lib/src/stream_transport_base.dart',
+  'sip_transport/lib/src/transport.dart',
+  'sip_transport/lib/src/udp_transport.dart',
+  'sip_transport/lib/src/websocket_transport_base.dart',
+};
+
+/// Files allowed to construct `Timer` / `Timer.periodic` directly.
+/// Almost always either the scheduler itself, or a transport that
+/// has to talk to a real socket and so owns its own keep-alive /
+/// idle-timeout timers.
+const _timerAllowlist = <String>{
+  'sip_route/lib/src/script_hot_loader.dart',
+  'sip_store/lib/src/in_memory_store.dart',
+  'sip_transaction/lib/src/scheduler.dart',
+  'sip_transport/lib/src/cert_watcher.dart',
+  'sip_transport/lib/src/stream_transport_base.dart',
+  'sip_uac/lib/src/keep_alive_pinger.dart',
+};
+
+void _ratchet({
+  required RegExp pattern,
+  required Set<String> allowlist,
+  required String ruleName,
+  required String ruleHint,
+}) {
+  final hits = <String>{};
+  for (final pkg in _allPackages()) {
+    for (final rel in _hits(_libDartFiles(pkg), pattern)) {
+      hits.add(rel);
+    }
+  }
+  final newOffenders = hits.difference(allowlist).toList()..sort();
+  final staleEntries = allowlist.difference(hits).toList()..sort();
+  expect(
+    newOffenders,
+    isEmpty,
+    reason:
+        '$ruleName: new files match `${pattern.pattern}` but are not '
+        'in the allowlist. $ruleHint If this introduction is '
+        'intentional, add the path to architecture_test.dart in the '
+        'same PR so reviewers see the policy waiver.',
+  );
+  expect(
+    staleEntries,
+    isEmpty,
+    reason:
+        '$ruleName allowlist contains files that no longer match '
+        '`${pattern.pattern}`. Remove them from architecture_test.dart '
+        'so the allowlist cannot rot.',
+  );
 }

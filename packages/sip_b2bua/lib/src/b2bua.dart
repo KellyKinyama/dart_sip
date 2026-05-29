@@ -44,6 +44,34 @@ final class B2buaRoute {
 typedef B2buaRouteFn =
     FutureOr<B2buaRoute?> Function(InboundSipMessage inbound);
 
+/// Which side of a B2BUA dialog a body belongs to.
+enum B2buaBodyPhase {
+  /// Initial INVITE body being forwarded from leg-A to leg-B.
+  aOfferToB,
+
+  /// B-leg's 2xx INVITE response body, being returned to leg-A.
+  bAnswerToA,
+
+  /// A-leg-initiated re-INVITE / UPDATE body (toward B), and the
+  /// answering body coming back from B.
+  aReinviteToB,
+
+  /// B-leg-initiated re-INVITE / UPDATE body (toward A), and the
+  /// answering body coming back from A.
+  bReinviteToA,
+}
+
+/// Caller-supplied rewriter for B2BUA bodies. Invoked just before a
+/// body is placed on an outbound request or response. Return [body]
+/// unchanged to skip rewriting (e.g. for non-SDP content types).
+typedef B2buaBodyRewriter =
+    Future<Uint8List> Function(
+      Uint8List body,
+      String contentType,
+      String aCallId,
+      B2buaBodyPhase phase,
+    );
+
 /// Minimal back-to-back user agent.
 ///
 /// Wires a full UAS + UAC pair on the A-side (transport ingress for
@@ -89,12 +117,15 @@ final class B2bua {
     DialogStore? bDialogStore,
     Scheduler scheduler = const SystemScheduler(),
     SipTimers timers = const SipTimers(),
+    Clock clock = const SystemClock(),
     this.b2buaFrom,
     this.onError,
+    this.bodyRewriter,
   }) : _aDialogStore = aDialogStore ?? InMemoryDialogStore(),
        _bDialogStore = bDialogStore ?? InMemoryDialogStore(),
        _scheduler = scheduler,
-       _timers = timers {
+       _timers = timers,
+       _clock = clock {
     aUac = TransactionalUacRunner(
       transport: aTransport,
       localContact: aLocalContact,
@@ -140,11 +171,13 @@ final class B2bua {
   final B2buaRouteFn routeInvite;
   final NameAddr? b2buaFrom;
   final void Function(Object error, StackTrace stack)? onError;
+  final B2buaBodyRewriter? bodyRewriter;
 
   final DialogStore _aDialogStore;
   final DialogStore _bDialogStore;
   final Scheduler _scheduler;
   final SipTimers _timers;
+  final Clock _clock;
 
   late final TransactionalUasRunner aUas;
   late final TransactionalUasRunner bUas;
@@ -216,12 +249,18 @@ final class B2bua {
 
     final body = inviteReq.bodyBytes();
     final contentType = inviteReq.firstHeader('content-type')?.value().trim();
+    final rewrittenBody = await _maybeRewrite(
+      body,
+      contentType,
+      aCallId,
+      B2buaBodyPhase.aOfferToB,
+    );
     final outReq = OutboundRequest(
       method: 'INVITE',
       requestUri: route.requestUri,
       from: route.from ?? b2buaFrom ?? _defaultFrom,
       to: route.to,
-      body: body,
+      body: rewrittenBody,
       contentType: contentType,
     );
 
@@ -266,7 +305,13 @@ final class B2bua {
           _confirmedByBDialogId[bDialog.id] = bridge;
         }
         final ct = fin.firstHeader('content-type')?.value().trim();
-        return UasReply.ok(body: fin.bodyBytes(), contentType: ct);
+        final answerBody = await _maybeRewrite(
+          fin.bodyBytes(),
+          ct,
+          aCallId,
+          B2buaBodyPhase.bAnswerToA,
+        );
+        return UasReply.ok(body: answerBody, contentType: ct);
       }
       return UasReply.status(code, fin.reasonPhrase);
     } catch (e, st) {
@@ -346,6 +391,35 @@ final class B2bua {
 
   // ---------------- mid-dialog bridges ----------------
 
+  /// Run the user-supplied [bodyRewriter] when one is configured and
+  /// the message has a non-empty body + content-type. The caller is
+  /// expected to substitute the result back into the outbound
+  /// request / response. No-op for null / empty bodies.
+  Future<Uint8List> _maybeRewrite(
+    Uint8List body,
+    String? contentType,
+    String aCallId,
+    B2buaBodyPhase phase,
+  ) async {
+    final r = bodyRewriter;
+    if (r == null || body.isEmpty || contentType == null) return body;
+    try {
+      return await r(body, contentType, aCallId, phase);
+    } catch (e, st) {
+      onError?.call(e, st);
+      return body;
+    }
+  }
+
+  /// Resolve the A-leg Call-ID for either leg of a bridged dialog.
+  /// Used to key the rewriter on a stable id across both directions.
+  String _aCallIdFor(Dialog localDialog, {required bool isAtoB}) {
+    final bridge = isAtoB
+        ? _confirmedByADialogId[localDialog.id]
+        : _confirmedByBDialogId[localDialog.id];
+    return bridge?.aDialog.callId ?? localDialog.callId;
+  }
+
   /// Resolve the peer-leg routing for an in-dialog request that
   /// arrived on the local leg. [isAtoB] is true when the request
   /// arrived on the A-leg and the relay goes out on the B-leg.
@@ -418,6 +492,16 @@ final class B2bua {
     }
     final body = req.bodyBytes();
     final contentType = req.firstHeader('content-type')?.value().trim();
+    final phase = isAtoB
+        ? B2buaBodyPhase.aReinviteToB
+        : B2buaBodyPhase.bReinviteToA;
+    final aCallId = _aCallIdFor(localDialog, isAtoB: isAtoB);
+    final rewrittenBody = await _maybeRewrite(
+      body,
+      contentType,
+      aCallId,
+      phase,
+    );
     try {
       final fin = await _sendInDialogNonInvite(
         transport: route.transport,
@@ -426,16 +510,20 @@ final class B2bua {
         localContact: route.localContact,
         destination: route.destination,
         method: 'UPDATE',
-        body: body,
+        body: rewrittenBody,
         contentType: contentType,
       );
       final code = fin.statusCode;
       if (code >= 200 && code < 300) {
         _refreshTargetFromResponse(route.dialog, fin);
-        return UasReply.ok(
-          body: fin.bodyBytes(),
-          contentType: fin.firstHeader('content-type')?.value().trim(),
+        final respCt = fin.firstHeader('content-type')?.value().trim();
+        final respBody = await _maybeRewrite(
+          fin.bodyBytes(),
+          respCt,
+          aCallId,
+          phase,
         );
+        return UasReply.ok(body: respBody, contentType: respCt);
       }
       return UasReply.status(code, fin.reasonPhrase);
     } catch (e, st) {
@@ -455,6 +543,16 @@ final class B2bua {
     }
     final body = req.bodyBytes();
     final contentType = req.firstHeader('content-type')?.value().trim();
+    final phase = isAtoB
+        ? B2buaBodyPhase.aReinviteToB
+        : B2buaBodyPhase.bReinviteToA;
+    final aCallId = _aCallIdFor(localDialog, isAtoB: isAtoB);
+    final rewrittenBody = await _maybeRewrite(
+      body,
+      contentType,
+      aCallId,
+      phase,
+    );
     try {
       final relayed = await _sendInviteOnDialog(
         transport: route.transport,
@@ -462,7 +560,7 @@ final class B2bua {
         dialog: route.dialog,
         localContact: route.localContact,
         destination: route.destination,
-        body: body,
+        body: rewrittenBody,
         contentType: contentType,
       );
       final fin = relayed.fin;
@@ -481,7 +579,12 @@ final class B2bua {
           onError?.call(e, st);
         }
         return UasReply.ok(
-          body: fin.bodyBytes(),
+          body: await _maybeRewrite(
+            fin.bodyBytes(),
+            fin.firstHeader('content-type')?.value().trim(),
+            aCallId,
+            phase,
+          ),
           contentType: fin.firstHeader('content-type')?.value().trim(),
         );
       }
@@ -511,9 +614,7 @@ final class B2bua {
     if (referTo == null || referTo.isEmpty) {
       return UasReply.status(400, 'Missing Refer-To');
     }
-    final extra = <MapEntry<String, String>>[
-      MapEntry('Refer-To', referTo),
-    ];
+    final extra = <MapEntry<String, String>>[MapEntry('Refer-To', referTo)];
     final referredBy = req.firstHeader('referred-by')?.value();
     if (referredBy != null) {
       extra.add(MapEntry('Referred-By', referredBy));
@@ -615,7 +716,7 @@ final class B2bua {
       host: sentBy.address.address,
       port: sentBy.port,
       params: SipParams.fromEntries(<MapEntry<String, String?>>[
-        MapEntry('branch', '$_magicCookie${_freshToken(7)}'),
+        MapEntry('branch', '$_magicCookie${_freshToken(7, _clock)}'),
       ]),
     );
   }
@@ -741,9 +842,9 @@ final class B2bua {
   }
 
   static int _tokenCounter = 0;
-  static String _freshToken(int len) {
+  static String _freshToken(int len, Clock clock) {
     final n = ++_tokenCounter;
-    final ts = DateTime.now().microsecondsSinceEpoch;
+    final ts = clock.now().microsecondsSinceEpoch;
     final raw = '$ts-$n'.codeUnits;
     final sb = StringBuffer();
     for (var i = 0; i < raw.length && sb.length < len; i++) {
