@@ -73,8 +73,7 @@ void main() {
             DateTime.now().isBefore(deadline)) {
           await Future<void>.delayed(const Duration(milliseconds: 10));
         }
-        expect(server.activeConnections, 1,
-            reason: 'inbound flow established');
+        expect(server.activeConnections, 1, reason: 'inbound flow established');
         expect(received, isNotEmpty);
         expect(watchdog.lastSeen, hasLength(1));
 
@@ -91,13 +90,15 @@ void main() {
         await _pump();
         expect(watchdog.flowDrops, 1);
         expect(watchdog.lastSeen, isEmpty);
-        expect(server.activeConnections, 0,
-            reason: 'dropConnection tore the inbound pool entry down');
+        expect(
+          server.activeConnections,
+          0,
+          reason: 'dropConnection tore the inbound pool entry down',
+        );
       },
     );
 
-    test('keeps the flow alive while inbound traffic continues',
-        () async {
+    test('keeps the flow alive while inbound traffic continues', () async {
       final server = await _bind();
       final client = await _bind();
       addTearDown(() async {
@@ -105,7 +106,9 @@ void main() {
         await server.close();
       });
 
-      server.incoming.listen((_) {/* drain */});
+      server.incoming.listen((_) {
+        /* drain */
+      });
 
       var now = DateTime(2026, 1, 1);
       DateTime clock() => now;

@@ -33,8 +33,7 @@ Future<TlsSipTransport> _bindTls() async {
 
 void main() {
   group('Registrar — TLS edge transport', () {
-    test('REGISTER over TLS → 200 OK and binding lands in store',
-        () async {
+    test('REGISTER over TLS → 200 OK and binding lands in store', () async {
       final server = await _bindTls();
       final client = await _bindTls();
       addTearDown(() async {
@@ -47,10 +46,7 @@ void main() {
         locationService: loc,
         servedDomains: const {'sip.example.com'},
       );
-      final runner = RegistrarRunner(
-        transport: server,
-        registrar: registrar,
-      );
+      final runner = RegistrarRunner(transport: server, registrar: registrar);
       await runner.start();
       addTearDown(runner.stop);
 
@@ -87,8 +83,11 @@ void main() {
 
       final resp = await got200.future.timeout(const Duration(seconds: 6));
       expect(resp.statusCode, 200);
-      expect(resp.firstHeader('contact'), isNotNull,
-          reason: '200 OK to REGISTER echoes the binding');
+      expect(
+        resp.firstHeader('contact'),
+        isNotNull,
+        reason: '200 OK to REGISTER echoes the binding',
+      );
       expect(loc.totalBindings, 1);
 
       final bindings = await loc.get('sip:alice@sip.example.com');
@@ -101,10 +100,7 @@ void main() {
       // Server saw an inbound TLS flow.
       expect(server.activeConnections, greaterThanOrEqualTo(1));
       // Sanity: the request really did ride a TLS Via.
-      expect(
-        resp.firstHeader('via')!.value(),
-        contains('SIP/2.0/TLS'),
-      );
+      expect(resp.firstHeader('via')!.value(), contains('SIP/2.0/TLS'));
       // serverPort is referenced only to keep the binding traceable.
       expect(serverPort, greaterThan(0));
     });

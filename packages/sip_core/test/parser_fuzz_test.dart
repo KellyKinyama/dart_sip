@@ -7,6 +7,7 @@
 ///
 /// Reproducibility: every case uses a fixed seed derived from the
 /// iteration index, so a failure prints the exact case that broke.
+@Tags(['fuzz'])
 library;
 
 import 'dart:convert';
@@ -107,15 +108,17 @@ void main() {
       }
     });
 
-    test('SipUri.parse: mutated valid URIs never throw outside SipParseError',
-        () {
-      for (var i = 0; i < _iterations; i++) {
-        final rnd = Random(0xB10C ^ i);
-        final uri = _randUri(rnd);
-        final mutated = _mutateString(rnd, uri);
-        _expectUriParseSafe(mutated, label: 'uri-mut#$i:$mutated');
-      }
-    });
+    test(
+      'SipUri.parse: mutated valid URIs never throw outside SipParseError',
+      () {
+        for (var i = 0; i < _iterations; i++) {
+          final rnd = Random(0xB10C ^ i);
+          final uri = _randUri(rnd);
+          final mutated = _mutateString(rnd, uri);
+          _expectUriParseSafe(mutated, label: 'uri-mut#$i:$mutated');
+        }
+      },
+    );
   });
 }
 
@@ -249,7 +252,8 @@ Uint8List _randomValidMessage(Random r, {bool withBody = true}) {
   final cseq = '${1 + r.nextInt(1000)} $method';
   final from = '<${_randUri(r)}>;tag=${_randHost(r)}';
   final to = '<${_randUri(r)}>${r.nextBool() ? ';tag=${_randHost(r)}' : ''}';
-  final via = 'SIP/2.0/UDP ${_randHost(r)}:${5000 + r.nextInt(1000)}'
+  final via =
+      'SIP/2.0/UDP ${_randHost(r)}:${5000 + r.nextInt(1000)}'
       ';branch=$branch';
   final body = (withBody && r.nextBool()) ? _randomBody(r) : Uint8List(0);
   final contentType = body.isEmpty ? '' : 'Content-Type: application/sdp\r\n';
@@ -294,11 +298,7 @@ String _randomGarbageHeaderLine(Random r) {
           '${_garbageAscii(r, 1 + r.nextInt(64))}';
     case 1:
       // Header with embedded NUL or control chars.
-      return 'X-Junk: ${String.fromCharCodes([
-            r.nextInt(32),
-            r.nextInt(32),
-            65 + r.nextInt(26),
-          ])}';
+      return 'X-Junk: ${String.fromCharCodes([r.nextInt(32), r.nextInt(32), 65 + r.nextInt(26)])}';
     case 2:
       // No colon at all.
       return _garbageAscii(r, 1 + r.nextInt(32));

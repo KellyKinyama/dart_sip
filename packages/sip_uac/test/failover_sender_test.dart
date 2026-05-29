@@ -10,13 +10,14 @@ import 'package:test/test.dart';
 const _parser = SipParser();
 
 Endpoint _ep(int port) => Endpoint(
-      address: InternetAddress('192.0.2.1'),
-      port: port,
-      protocol: TransportProtocol.udp,
-    );
+  address: InternetAddress('192.0.2.1'),
+  port: port,
+  protocol: TransportProtocol.udp,
+);
 
 SipResponse _resp(int status, String reason) {
-  final wire = 'SIP/2.0 $status $reason\r\n'
+  final wire =
+      'SIP/2.0 $status $reason\r\n'
       'Via: SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bKfake\r\n'
       'From: <sip:alice@example.com>;tag=a\r\n'
       'To: <sip:bob@example.com>;tag=b\r\n'
@@ -27,18 +28,17 @@ SipResponse _resp(int status, String reason) {
 }
 
 OutboundRequest _options() => OutboundRequest(
-      method: 'OPTIONS',
-      requestUri: SipUri.parse('sip:bob@example.com'),
-      from: NameAddr.parse('<sip:alice@example.com>'),
-      to: NameAddr.parse('<sip:bob@example.com>'),
-    );
+  method: 'OPTIONS',
+  requestUri: SipUri.parse('sip:bob@example.com'),
+  from: NameAddr.parse('<sip:alice@example.com>'),
+  to: NameAddr.parse('<sip:bob@example.com>'),
+);
 
 void main() {
   final target = SipUri.parse('sip:bob@example.com');
 
   group('FailoverSender', () {
-    test('returns the first non-failover response and stops there',
-        () async {
+    test('returns the first non-failover response and stops there', () async {
       final ep1 = _ep(5061);
       final ep2 = _ep(5062);
       final ep3 = _ep(5063);
@@ -77,8 +77,7 @@ void main() {
       expect(sender.lastAttempted, [ep1, ep2, ep3]);
     });
 
-    test('throws FailoverNoTargets when resolver returns empty',
-        () async {
+    test('throws FailoverNoTargets when resolver returns empty', () async {
       final sender = FailoverSender(
         resolveTargets: (_) async => const <Endpoint>[],
         sendOp: (req, ep) async => _resp(200, 'OK'),
@@ -90,8 +89,7 @@ void main() {
       );
     });
 
-    test('throws FailoverExhausted when every endpoint fails',
-        () async {
+    test('throws FailoverExhausted when every endpoint fails', () async {
       final ep1 = _ep(5061);
       final ep2 = _ep(5062);
       final sender = FailoverSender(
@@ -104,9 +102,11 @@ void main() {
 
       await expectLater(
         sender.send(_options(), target),
-        throwsA(isA<FailoverExhausted>()
-            .having((e) => e.attempted.length, 'attempts', 2)
-            .having((e) => e.target, 'target', target)),
+        throwsA(
+          isA<FailoverExhausted>()
+              .having((e) => e.attempted.length, 'attempts', 2)
+              .having((e) => e.target, 'target', target),
+        ),
       );
       expect(sender.lastAttempted, [ep1, ep2]);
     });

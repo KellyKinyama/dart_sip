@@ -1,3 +1,6 @@
+@Tags(['loopback'])
+library;
+
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -70,10 +73,12 @@ void main() {
       client.incoming.listen(responded.complete);
 
       await client.send(
-        utf8.encode(_buildOptions(
-          toPort: server.localEndpoint.port,
-          fromPort: client.localEndpoint.port,
-        )),
+        utf8.encode(
+          _buildOptions(
+            toPort: server.localEndpoint.port,
+            fromPort: client.localEndpoint.port,
+          ),
+        ),
         server.localEndpoint,
       );
 
@@ -81,8 +86,7 @@ void main() {
       expect((got.message as SipRequest).method, 'OPTIONS');
       expect(got.source.protocol, TransportProtocol.tls);
 
-      final reply =
-          await responded.future.timeout(const Duration(seconds: 4));
+      final reply = await responded.future.timeout(const Duration(seconds: 4));
       expect((reply.message as SipResponse).statusCode, 200);
     });
 
@@ -98,36 +102,42 @@ void main() {
       );
     });
 
-    test('untrusted certificate is refused when onBadCertificate is absent',
-        () async {
-      final strictClient = TlsSipTransport(
-        bindAddress: InternetAddress.loopbackIPv4,
-        bindPort: 0,
-        serverContext: _serverContext(),
-        // No onBadCertificate → SecureSocket will reject self-signed.
-      );
-      await strictClient.start();
-      addTearDown(strictClient.close);
+    test(
+      'untrusted certificate is refused when onBadCertificate is absent',
+      () async {
+        final strictClient = TlsSipTransport(
+          bindAddress: InternetAddress.loopbackIPv4,
+          bindPort: 0,
+          serverContext: _serverContext(),
+          // No onBadCertificate → SecureSocket will reject self-signed.
+        );
+        await strictClient.start();
+        addTearDown(strictClient.close);
 
-      expect(
-        () => strictClient.send(
-          utf8.encode(_buildOptions(
-            toPort: server.localEndpoint.port,
-            fromPort: strictClient.localEndpoint.port,
-          )),
-          server.localEndpoint,
-        ),
-        throwsA(isA<HandshakeException>()),
-      );
-    });
+        expect(
+          () => strictClient.send(
+            utf8.encode(
+              _buildOptions(
+                toPort: server.localEndpoint.port,
+                fromPort: strictClient.localEndpoint.port,
+              ),
+            ),
+            server.localEndpoint,
+          ),
+          throwsA(isA<HandshakeException>()),
+        );
+      },
+    );
   });
 }
 
 String _buildOptions({required int toPort, required int fromPort}) {
   final h = StringBuffer()
     ..write('OPTIONS sip:server@127.0.0.1:$toPort SIP/2.0\r\n')
-    ..write('Via: SIP/2.0/TLS 127.0.0.1:$fromPort;branch=z9hG4bK-'
-        '${DateTime.now().microsecondsSinceEpoch}\r\n')
+    ..write(
+      'Via: SIP/2.0/TLS 127.0.0.1:$fromPort;branch=z9hG4bK-'
+      '${DateTime.now().microsecondsSinceEpoch}\r\n',
+    )
     ..write('Max-Forwards: 70\r\n')
     ..write('To: <sip:server@127.0.0.1:$toPort>\r\n')
     ..write('From: <sip:client@127.0.0.1:$fromPort>;tag=a\r\n')

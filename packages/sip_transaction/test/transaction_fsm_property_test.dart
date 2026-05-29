@@ -18,6 +18,7 @@
 ///   - client: at most one [FinalResponseEvent], at most one
 ///     [TransactionTimeoutEvent];
 ///   - INVITE server: at most one [AckReceivedEvent].
+@Tags(['fsm-property'])
 library;
 
 import 'dart:math';
@@ -46,8 +47,12 @@ void main() {
           _checkClientInvariants(ctx, label: 'invc#$s step$i');
         }
         ctx.scheduler.drain();
-        _checkFinalInvariants(ctx.tx, ctx.scheduler, ctx.events,
-            label: 'invc#$s final');
+        _checkFinalInvariants(
+          ctx.tx,
+          ctx.scheduler,
+          ctx.events,
+          label: 'invc#$s final',
+        );
       }
     });
 
@@ -61,8 +66,12 @@ void main() {
           _checkClientInvariants(ctx, label: 'nic#$s step$i');
         }
         ctx.scheduler.drain();
-        _checkFinalInvariants(ctx.tx, ctx.scheduler, ctx.events,
-            label: 'nic#$s final');
+        _checkFinalInvariants(
+          ctx.tx,
+          ctx.scheduler,
+          ctx.events,
+          label: 'nic#$s final',
+        );
       }
     });
 
@@ -78,8 +87,12 @@ void main() {
         // down. Force a final so the FSM can drain to terminated.
         _finalizeInviteServer(ctx);
         ctx.scheduler.drain();
-        _checkFinalInvariants(ctx.tx, ctx.scheduler, ctx.events,
-            label: 'invs#$s final');
+        _checkFinalInvariants(
+          ctx.tx,
+          ctx.scheduler,
+          ctx.events,
+          label: 'invs#$s final',
+        );
       }
     });
 
@@ -93,8 +106,12 @@ void main() {
         }
         _finalizeNonInviteServer(ctx);
         ctx.scheduler.drain();
-        _checkFinalInvariants(ctx.tx, ctx.scheduler, ctx.events,
-            label: 'nis#$s final');
+        _checkFinalInvariants(
+          ctx.tx,
+          ctx.scheduler,
+          ctx.events,
+          label: 'nis#$s final',
+        );
       }
     });
   });
@@ -235,19 +252,39 @@ void _stepInviteServer(_ServerCtx ctx, Random r) {
       if (tx.state != TransactionState.proceeding) break;
       final code = _pickProvisional(r);
       final resp = _response(ctx.request, code, 'Try');
-      tx.sendResponse(resp, wire(buildResponseWire(ctx.request,
-          status: code, reason: 'Try')));
+      tx.sendResponse(
+        resp,
+        wire(buildResponseWire(ctx.request, status: code, reason: 'Try')),
+      );
     case 1:
       if (tx.state != TransactionState.proceeding) break;
       final resp = _response(ctx.request, 200, 'OK', toTag: 'srv');
-      tx.sendResponse(resp, wire(buildResponseWire(ctx.request,
-          status: 200, reason: 'OK', toTag: 'srv')));
+      tx.sendResponse(
+        resp,
+        wire(
+          buildResponseWire(
+            ctx.request,
+            status: 200,
+            reason: 'OK',
+            toTag: 'srv',
+          ),
+        ),
+      );
     case 2:
       if (tx.state != TransactionState.proceeding) break;
       final code = _pickNon2xxFinal(r);
       final resp = _response(ctx.request, code, 'Nope', toTag: 'srv');
-      tx.sendResponse(resp, wire(buildResponseWire(ctx.request,
-          status: code, reason: 'Nope', toTag: 'srv')));
+      tx.sendResponse(
+        resp,
+        wire(
+          buildResponseWire(
+            ctx.request,
+            status: code,
+            reason: 'Nope',
+            toTag: 'srv',
+          ),
+        ),
+      );
     case 3:
       // INVITE retransmission.
       tx.receiveRequest(ctx.request, wire(buildInviteWire(branch: 'z9hG4bKx')));
@@ -272,8 +309,10 @@ void _stepNonInviteServer(_ServerCtx ctx, Random r) {
       }
       final code = _pickProvisional(r);
       final resp = _response(ctx.request, code, 'Try');
-      tx.sendResponse(resp, wire(buildResponseWire(ctx.request,
-          status: code, reason: 'Try')));
+      tx.sendResponse(
+        resp,
+        wire(buildResponseWire(ctx.request, status: code, reason: 'Try')),
+      );
     case 1:
       if (tx.state != TransactionState.trying &&
           tx.state != TransactionState.proceeding) {
@@ -281,12 +320,23 @@ void _stepNonInviteServer(_ServerCtx ctx, Random r) {
       }
       final code = _pickAnyFinal(r);
       final resp = _response(ctx.request, code, 'Done', toTag: 'srv');
-      tx.sendResponse(resp, wire(buildResponseWire(ctx.request,
-          status: code, reason: 'Done', toTag: 'srv')));
+      tx.sendResponse(
+        resp,
+        wire(
+          buildResponseWire(
+            ctx.request,
+            status: code,
+            reason: 'Done',
+            toTag: 'srv',
+          ),
+        ),
+      );
     case 2:
       // OPTIONS retransmission.
-      tx.receiveRequest(ctx.request,
-          wire(buildOptionsWire(branch: 'z9hG4bKopt')));
+      tx.receiveRequest(
+        ctx.request,
+        wire(buildOptionsWire(branch: 'z9hG4bKopt')),
+      );
     case 3:
       ctx.scheduler.advance(_smallDelay(r));
     case 4:
@@ -310,8 +360,11 @@ void _checkClientInvariants(_ClientCtx ctx, {required String label}) {
   );
 }
 
-void _checkServerInvariants(_ServerCtx ctx,
-    {required String label, required bool isInvite}) {
+void _checkServerInvariants(
+  _ServerCtx ctx, {
+  required String label,
+  required bool isInvite,
+}) {
   _commonInvariants(ctx.events, label: label);
   if (isInvite) {
     expect(
@@ -335,7 +388,8 @@ void _commonInvariants(List<TransactionEvent> events, {required String label}) {
     expect(
       terminatedIndex,
       events.length - 1,
-      reason: '$label: no events emitted after termination '
+      reason:
+          '$label: no events emitted after termination '
           '(saw ${events.skip(terminatedIndex + 1).map((e) => e.runtimeType).toList()})',
     );
   }
@@ -347,10 +401,16 @@ void _checkFinalInvariants(
   List<TransactionEvent> events, {
   required String label,
 }) {
-  expect(tx.state, TransactionState.terminated,
-      reason: '$label: drained FSM must be terminated');
-  expect(scheduler.pendingCount, 0,
-      reason: '$label: no pending timers after drain');
+  expect(
+    tx.state,
+    TransactionState.terminated,
+    reason: '$label: drained FSM must be terminated',
+  );
+  expect(
+    scheduler.pendingCount,
+    0,
+    reason: '$label: no pending timers after drain',
+  );
   expect(
     events.whereType<TransactionTerminatedEvent>().length,
     1,
@@ -360,8 +420,7 @@ void _checkFinalInvariants(
 
 // --------------------------- helpers -------------------------------
 
-int _pickProvisional(Random r) =>
-    const [100, 180, 181, 182, 183][r.nextInt(5)];
+int _pickProvisional(Random r) => const [100, 180, 181, 182, 183][r.nextInt(5)];
 int _pickNon2xxFinal(Random r) =>
     const [300, 302, 400, 404, 408, 486, 500, 503, 603][r.nextInt(9)];
 int _pickAnyFinal(Random r) => r.nextInt(2) == 0
@@ -373,8 +432,12 @@ Duration _smallDelay(Random r) =>
 Duration _largeDelay(Random r) =>
     Duration(seconds: const [5, 10, 20, 32, 40, 60][r.nextInt(6)]);
 
-SipResponse _response(SipRequest req, int code, String reason,
-    {String? toTag}) {
+SipResponse _response(
+  SipRequest req,
+  int code,
+  String reason, {
+  String? toTag,
+}) {
   final w = buildResponseWire(req, status: code, reason: reason, toTag: toTag);
   return _parser.parse(wire(w)) as SipResponse;
 }
@@ -383,8 +446,12 @@ void _finalizeInviteServer(_ServerCtx ctx) {
   final tx = ctx.tx as InviteServerTransaction;
   if (tx.state == TransactionState.proceeding) {
     final resp = _response(ctx.request, 200, 'OK', toTag: 'srv');
-    tx.sendResponse(resp, wire(buildResponseWire(ctx.request,
-        status: 200, reason: 'OK', toTag: 'srv')));
+    tx.sendResponse(
+      resp,
+      wire(
+        buildResponseWire(ctx.request, status: 200, reason: 'OK', toTag: 'srv'),
+      ),
+    );
   }
 }
 
@@ -393,8 +460,12 @@ void _finalizeNonInviteServer(_ServerCtx ctx) {
   if (tx.state == TransactionState.trying ||
       tx.state == TransactionState.proceeding) {
     final resp = _response(ctx.request, 200, 'OK', toTag: 'srv');
-    tx.sendResponse(resp, wire(buildResponseWire(ctx.request,
-        status: 200, reason: 'OK', toTag: 'srv')));
+    tx.sendResponse(
+      resp,
+      wire(
+        buildResponseWire(ctx.request, status: 200, reason: 'OK', toTag: 'srv'),
+      ),
+    );
   }
 }
 

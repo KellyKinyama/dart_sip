@@ -91,11 +91,13 @@ Future<void> main(List<String> args) async {
     await tls.start();
     stderr.writeln('registrar (tls) on ${tls.localEndpoint}');
     tls.events.listen((e) => stderr.writeln('[tls event] $e'));
-    runners.add(RegistrarRunner(
-      transport: tls,
-      registrar: registrar,
-      onError: (e, _) => stderr.writeln('[tls error] $e'),
-    ));
+    runners.add(
+      RegistrarRunner(
+        transport: tls,
+        registrar: registrar,
+        onError: (e, _) => stderr.writeln('[tls error] $e'),
+      ),
+    );
   } else if (tlsPortStr != null || tlsCert != null || tlsKey != null) {
     stderr.writeln(
       '[tls] skipped: set TLS_PORT, TLS_CERT_FILE and TLS_KEY_FILE together',

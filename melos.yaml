@@ -9,21 +9,94 @@ command:
 
 scripts:
   analyze:
-    description: Run dart analyze in every package
+    description: Run dart analyze --fatal-infos in every package
     run: dart analyze --fatal-infos
     exec:
       concurrency: 4
 
-  test:
-    description: Run dart test in every package that has tests
-    run: dart test
+  format-check:
+    description: Verify formatting (CI gate)
+    run: dart format --output=none --set-exit-if-changed .
+    exec:
+      concurrency: 4
+
+  format-fix:
+    description: Apply dart format in place
+    run: dart format .
+    exec:
+      concurrency: 4
+
+  # ---- Test taxonomy (see ROADMAP.md, T1) -------------------------
+  # Untagged tests are treated as `unit`. Long / external tags must
+  # be opted into explicitly.
+
+  test:unit:
+    description: Fast tests only (excludes fuzz/loopback/interop/soak/perf/fsm-property)
+    run: dart test -x fuzz -x loopback -x interop -x soak -x perf -x fsm-property
     exec:
       concurrency: 1
     packageFilters:
       dirExists: test
 
-  format-check:
-    description: Verify formatting
-    run: dart format --output=none --set-exit-if-changed .
+  test:fuzz:
+    description: Deterministic fuzz tests
+    run: dart test -t fuzz
     exec:
-      concurrency: 4
+      concurrency: 1
+    packageFilters:
+      dirExists: test
+
+  test:loopback:
+    description: Real-socket loopback integration tests
+    run: dart test -t loopback
+    exec:
+      concurrency: 1
+    packageFilters:
+      dirExists: test
+
+  test:property:
+    description: FSM / property randomized tests
+    run: dart test -t fsm-property
+    exec:
+      concurrency: 1
+    packageFilters:
+      dirExists: test
+
+  test:interop:
+    description: Tests that talk to external processes (sipp, rtpengine, ...)
+    run: dart test -t interop
+    exec:
+      concurrency: 1
+    packageFilters:
+      dirExists: test
+
+  test:full:
+    description: Everything except soak / perf (CI default)
+    run: dart test -x soak -x perf
+    exec:
+      concurrency: 1
+    packageFilters:
+      dirExists: test
+
+  test:soak:
+    description: Long-running stability runs (nightly only)
+    run: dart test -t soak
+    exec:
+      concurrency: 1
+    packageFilters:
+      dirExists: test
+
+  test:perf:
+    description: Benchmark regression gates
+    run: dart test -t perf
+    exec:
+      concurrency: 1
+    packageFilters:
+      dirExists: test
+
+  # Back-compat alias.
+  test:
+    description: Alias for test:unit
+    run: melos run test:unit
+    exec:
+      concurrency: 1

@@ -5,6 +5,7 @@
 /// [StatefulProxyRunner]. Drives a complete INVITE / 200 OK / ACK
 /// flow through actual network sockets to pin the assembled-stack
 /// contract (transport <-> tx mgr <-> proxy <-> wire framing).
+@Tags(['loopback'])
 library;
 
 import 'dart:async';

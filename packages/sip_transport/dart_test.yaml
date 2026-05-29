@@ -1,0 +1,26 @@
+# Per-package dart_test.yaml — kept identical across packages.
+# Edit dart_test.base.yaml at the workspace root and re-sync.
+#
+# Tag taxonomy (see ROADMAP.md, T1):
+#   unit          pure logic, no I/O (default for untagged tests)
+#   fsm-property  randomized FSM walks / property tests
+#   fuzz          parser / decoder fuzz with deterministic seeds
+#   loopback      real sockets on 127.0.0.1
+#   interop       talks to external processes (sipp, rtpengine, ...)
+#   soak          long-running stability runs (nightly only)
+#   perf          benchmarks asserting regression gates
+
+tags:
+  unit:
+  fsm-property:
+    timeout: 2x
+  fuzz:
+    timeout: 4x
+  loopback:
+    timeout: 2x
+  interop:
+    timeout: 4x
+  soak:
+    timeout: none
+  perf:
+    timeout: 2x

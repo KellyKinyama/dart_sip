@@ -22,11 +22,10 @@ final class InboundFlowWatchdog {
     Duration? sweepInterval,
     Stream<void>? tickSource,
     DateTime Function()? clock,
-  })  : sweepInterval = sweepInterval ?? (idleTimeout ~/ 2),
-        _tickSource = tickSource,
-        _clock = clock ?? DateTime.now,
-        assert(idleTimeout > Duration.zero,
-            'idleTimeout must be positive');
+  }) : sweepInterval = sweepInterval ?? (idleTimeout ~/ 2),
+       _tickSource = tickSource,
+       _clock = clock ?? DateTime.now,
+       assert(idleTimeout > Duration.zero, 'idleTimeout must be positive');
 
   final StreamSipTransportBase transport;
   final Duration idleTimeout;

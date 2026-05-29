@@ -1,0 +1,6 @@
+# melos_managed_dependency_overrides: sip_core,sip_transport
+dependency_overrides:
+  sip_core:
+    path: ..\\sip_core
+  sip_transport:
+    path: ..\\sip_transport

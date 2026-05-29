@@ -1,5 +1,6 @@
 export 'src/handle.dart';
 export 'src/failover_sender.dart';
+export 'src/invite_failover_sender.dart';
 export 'src/keep_alive_pinger.dart';
 export 'src/managed_keep_alive_flow.dart';
 export 'src/outbound_flow_recovery.dart';

@@ -1,0 +1,43 @@
+name: nightly
+
+on:
+  schedule:
+    - cron: '0 6 * * *'  # 06:00 UTC daily
+  workflow_dispatch: {}
+
+jobs:
+  fuzz-long:
+    name: long fuzz
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dart-lang/setup-dart@v1
+        with:
+          sdk: stable
+      - run: dart pub global activate melos
+      - run: melos bootstrap
+      # Re-run the fuzz bucket many times with rotating seed offsets.
+      # When tool/fuzz.dart lands (ROADMAP T4) this becomes a single
+      # bounded-time call: `dart run tool/fuzz.dart --minutes 30`.
+      - name: rotating fuzz seeds
+        run: |
+          for i in 1 2 3 4 5 6 7 8 9 10; do
+            echo "== fuzz pass $i =="
+            melos run test:fuzz
+          done
+
+  soak:
+    name: soak (placeholder)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dart-lang/setup-dart@v1
+        with:
+          sdk: stable
+      - run: dart pub global activate melos
+      - run: melos bootstrap
+      # Wired up once ROADMAP T5 (`sip_testnet`) + T7 land. Until then
+      # this job is intentionally a no-op so the cron stays warm.
+      - run: echo "soak suite not yet implemented (see ROADMAP T5 + T7)"

@@ -1,0 +1,35 @@
+# Shared dart_test.yaml for every package in the workspace.
+# Tags partition the suite so CI and devs can run focused subsets.
+#
+#   unit         — pure logic, no I/O, < 30s aggregate target
+#   fsm-property — randomized FSM walks / property tests
+#   fuzz         — parser / decoder fuzz with deterministic seeds
+#   loopback     — real sockets on 127.0.0.1
+#   interop     — talks to external processes (sipp, rtpengine, ...)
+#   soak         — long-running stability runs (nightly only)
+#   perf         — benchmarks asserting regression gates
+#
+# Untagged tests are treated as `unit` by `test:unit` runs.
+
+tags:
+  unit:
+  fsm-property:
+    timeout: 2x
+  fuzz:
+    timeout: 4x
+  loopback:
+    timeout: 2x
+  interop:
+    timeout: 4x
+  soak:
+    timeout: none
+  perf:
+    timeout: 2x
+
+# Default: exclude long/external tags unless explicitly requested.
+# CI overrides with `--run-skipped` or `-t <tag>`.
+add_tags:
+  - unit
+
+# Treat any test that does NOT declare a tag as `unit` for selection.
+# (`dart test -t unit` will still pick them up because of add_tags.)

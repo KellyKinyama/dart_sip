@@ -10,10 +10,8 @@ import 'outbound_request.dart';
 /// Function that hands a request off to a transaction layer at a
 /// specific [Endpoint] and yields the final response. Typically wraps
 /// `runner.send(req, ep).then((h) => h.finalResponse)`.
-typedef UacSendOp = Future<SipResponse> Function(
-  OutboundRequest req,
-  Endpoint destination,
-);
+typedef UacSendOp =
+    Future<SipResponse> Function(OutboundRequest req, Endpoint destination);
 
 /// Convenience adapter that bridges a runner-style sender (returning
 /// a [UacRequestHandle]) to the [UacSendOp] signature expected by
@@ -63,10 +61,7 @@ final class FailoverExhausted implements Exception {
 /// has additional dialog/CANCEL semantics that this helper does not
 /// model. Use it for OPTIONS, MESSAGE, REGISTER, etc.
 final class FailoverSender {
-  FailoverSender({
-    required this.resolveTargets,
-    required this.sendOp,
-  });
+  FailoverSender({required this.resolveTargets, required this.sendOp});
 
   final TargetResolver resolveTargets;
   final UacSendOp sendOp;

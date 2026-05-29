@@ -26,13 +26,12 @@ InboundSipMessage _inbound(
   String wire, {
   required Endpoint source,
   required Endpoint local,
-}) =>
-    InboundSipMessage(
-      message: _parser.parse(Uint8List.fromList(utf8.encode(wire))),
-      source: source,
-      local: local,
-      receivedAt: DateTime.now(),
-    );
+}) => InboundSipMessage(
+  message: _parser.parse(Uint8List.fromList(utf8.encode(wire))),
+  source: source,
+  local: local,
+  receivedAt: DateTime.now(),
+);
 
 String _registerWire({
   required String callId,
@@ -99,108 +98,102 @@ void main() {
     const username = 'alice';
     const password = 's3cret';
 
-    test(
-      'unauth REGISTER → 401; re-REGISTER with credentials → 200',
-      () async {
-        final transport = _FakeTransport(local: _ep('127.0.0.1', 5060));
-        final loc = InMemoryLocationService();
-        final challenger = DigestChallenger(
-          realm: realm,
-          passwordLookup: (u, r) async {
-            if (u == username && r == realm) {
-              return const Credentials.password(password);
-            }
-            return null;
-          },
-        );
-        final registrar = Registrar(
-          locationService: loc,
-          servedDomains: const {realm},
-          authenticator: challenger,
-        );
-        final runner = RegistrarRunner(
-          transport: transport,
-          registrar: registrar,
-        );
-        await runner.start();
-        addTearDown(() async {
-          await runner.stop();
-          await transport.close();
-        });
-
-        // ---- 1) Unauth REGISTER → 401 ----
-        transport.deliver(
-          _inbound(
-            _registerWire(
-              callId: 'auth-1',
-              cseq: 1,
-              branch: 'z9hG4bK-noauth',
-            ),
-            source: _ep('127.0.0.1', 6001),
-            local: _ep('127.0.0.1', 5060),
-          ),
-        );
-        await Future<void>.delayed(Duration.zero);
-
-        expect(transport.sent, hasLength(1));
-        final challengeResp = _parser
-                .parse(Uint8List.fromList(transport.sent.single.bytes))
-            as SipResponse;
-        expect(challengeResp.statusCode, 401);
-        expect(loc.totalBindings, 0, reason: 'no binding before auth');
-
-        final wwwAuth = challengeResp.firstHeader('www-authenticate');
-        expect(wwwAuth, isNotNull);
-        final challenge = AuthHeader.parse(wwwAuth!.value());
-        expect(challenge.scheme, 'digest');
-        expect(challenge.params['realm'], realm);
-
-        // ---- 2) Authed REGISTER → 200 ----
-        final auth = DigestResponder().answer(
-          challenge: challenge,
-          method: 'REGISTER',
-          digestUri: 'sip:sip.example.com',
-          username: username,
-          password: password,
-        );
-        transport.deliver(
-          _inbound(
-            _registerWire(
-              callId: 'auth-1',
-              cseq: 2,
-              branch: 'z9hG4bK-auth',
-              authorization: auth.toString(),
-            ),
-            source: _ep('127.0.0.1', 6001),
-            local: _ep('127.0.0.1', 5060),
-          ),
-        );
-        await Future<void>.delayed(Duration.zero);
-
-        expect(transport.sent, hasLength(2));
-        final okResp = _parser
-                .parse(Uint8List.fromList(transport.sent[1].bytes))
-            as SipResponse;
-        expect(okResp.statusCode, 200);
-        expect(loc.totalBindings, 1);
-      },
-    );
-
-    test('REGISTER with wrong password → 401 (not 403)', () async {
+    test('unauth REGISTER → 401; re-REGISTER with credentials → 200', () async {
       final transport = _FakeTransport(local: _ep('127.0.0.1', 5060));
       final loc = InMemoryLocationService();
       final challenger = DigestChallenger(
         realm: realm,
-        passwordLookup: (u, r) async =>
-            const Credentials.password(password),
+        passwordLookup: (u, r) async {
+          if (u == username && r == realm) {
+            return const Credentials.password(password);
+          }
+          return null;
+        },
       );
       final registrar = Registrar(
         locationService: loc,
         servedDomains: const {realm},
         authenticator: challenger,
       );
-      final runner =
-          RegistrarRunner(transport: transport, registrar: registrar);
+      final runner = RegistrarRunner(
+        transport: transport,
+        registrar: registrar,
+      );
+      await runner.start();
+      addTearDown(() async {
+        await runner.stop();
+        await transport.close();
+      });
+
+      // ---- 1) Unauth REGISTER → 401 ----
+      transport.deliver(
+        _inbound(
+          _registerWire(callId: 'auth-1', cseq: 1, branch: 'z9hG4bK-noauth'),
+          source: _ep('127.0.0.1', 6001),
+          local: _ep('127.0.0.1', 5060),
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+
+      expect(transport.sent, hasLength(1));
+      final challengeResp =
+          _parser.parse(Uint8List.fromList(transport.sent.single.bytes))
+              as SipResponse;
+      expect(challengeResp.statusCode, 401);
+      expect(loc.totalBindings, 0, reason: 'no binding before auth');
+
+      final wwwAuth = challengeResp.firstHeader('www-authenticate');
+      expect(wwwAuth, isNotNull);
+      final challenge = AuthHeader.parse(wwwAuth!.value());
+      expect(challenge.scheme, 'digest');
+      expect(challenge.params['realm'], realm);
+
+      // ---- 2) Authed REGISTER → 200 ----
+      final auth = DigestResponder().answer(
+        challenge: challenge,
+        method: 'REGISTER',
+        digestUri: 'sip:sip.example.com',
+        username: username,
+        password: password,
+      );
+      transport.deliver(
+        _inbound(
+          _registerWire(
+            callId: 'auth-1',
+            cseq: 2,
+            branch: 'z9hG4bK-auth',
+            authorization: auth.toString(),
+          ),
+          source: _ep('127.0.0.1', 6001),
+          local: _ep('127.0.0.1', 5060),
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+
+      expect(transport.sent, hasLength(2));
+      final okResp =
+          _parser.parse(Uint8List.fromList(transport.sent[1].bytes))
+              as SipResponse;
+      expect(okResp.statusCode, 200);
+      expect(loc.totalBindings, 1);
+    });
+
+    test('REGISTER with wrong password → 401 (not 403)', () async {
+      final transport = _FakeTransport(local: _ep('127.0.0.1', 5060));
+      final loc = InMemoryLocationService();
+      final challenger = DigestChallenger(
+        realm: realm,
+        passwordLookup: (u, r) async => const Credentials.password(password),
+      );
+      final registrar = Registrar(
+        locationService: loc,
+        servedDomains: const {realm},
+        authenticator: challenger,
+      );
+      final runner = RegistrarRunner(
+        transport: transport,
+        registrar: registrar,
+      );
       await runner.start();
       addTearDown(() async {
         await runner.stop();
@@ -209,22 +202,18 @@ void main() {
 
       transport.deliver(
         _inbound(
-          _registerWire(
-            callId: 'auth-2',
-            cseq: 1,
-            branch: 'z9hG4bK-noauth-2',
-          ),
+          _registerWire(callId: 'auth-2', cseq: 1, branch: 'z9hG4bK-noauth-2'),
           source: _ep('127.0.0.1', 6001),
           local: _ep('127.0.0.1', 5060),
         ),
       );
       await Future<void>.delayed(Duration.zero);
-      final challengeResp = _parser
-              .parse(Uint8List.fromList(transport.sent.single.bytes))
-          as SipResponse;
-      final challenge =
-          AuthHeader.parse(challengeResp.firstHeader('www-authenticate')!
-              .value());
+      final challengeResp =
+          _parser.parse(Uint8List.fromList(transport.sent.single.bytes))
+              as SipResponse;
+      final challenge = AuthHeader.parse(
+        challengeResp.firstHeader('www-authenticate')!.value(),
+      );
 
       final wrongAuth = DigestResponder().answer(
         challenge: challenge,
@@ -248,9 +237,9 @@ void main() {
       await Future<void>.delayed(Duration.zero);
 
       expect(transport.sent, hasLength(2));
-      final resp = _parser
-              .parse(Uint8List.fromList(transport.sent[1].bytes))
-          as SipResponse;
+      final resp =
+          _parser.parse(Uint8List.fromList(transport.sent[1].bytes))
+              as SipResponse;
       expect(resp.statusCode, 401);
       expect(loc.totalBindings, 0);
     });
