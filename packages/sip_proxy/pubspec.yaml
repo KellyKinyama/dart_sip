@@ -23,6 +23,8 @@ dependencies:
 
 dev_dependencies:
   lints: ^5.0.0
+  rtpengine_dart:
+    path: ../../../rtpengine/dart/rtpengine_dart
   sip_store:
     path: ../sip_store
   test: ^1.25.0
