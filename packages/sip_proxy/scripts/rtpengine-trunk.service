@@ -1,0 +1,47 @@
+[Unit]
+Description=PBX <-> multi-provider anchored SIP trunk (dart_sip)
+Documentation=file:///opt/rtpengine/docs/multi-provider-trunk.md
+After=network-online.target rtpengine-media-proxy.service
+Wants=network-online.target
+# The media proxy must exist for the trunk to do anchor calls, but the
+# trunk can start slightly ahead — it will retry on first INVITE.
+Requires=
+
+[Service]
+Type=simple
+User=rtpengine
+Group=rtpengine
+
+# Deploy layout:
+#   /usr/local/bin/pbx_multi_provider_anchor_trunk   (the binary)
+#   /etc/rtpengine/providers.json                    (fleet config)
+#
+# See packages/sip_proxy/example/pbx_multi_provider_anchor_trunk.dart
+# --help for the JSON schema and per-flag overrides.
+
+ExecStart=/usr/local/bin/pbx_multi_provider_anchor_trunk \
+    --config /etc/rtpengine/providers.json
+
+Restart=on-failure
+RestartSec=2s
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=rtpengine-trunk
+
+# Reasonable hardening — the process only needs UDP/5060 and outbound
+# HTTP to the media proxy. It never touches the filesystem after
+# start.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadOnlyPaths=/etc/rtpengine
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+RestrictAddressFamilies=AF_INET AF_INET6
+
+# Tune if you expect thousands of concurrent dialogs.
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

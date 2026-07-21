@@ -1,0 +1,17 @@
+{
+  "bind":      "0.0.0.0:5060",
+  "advertise": "10.1.8.20:5060",
+  "pbx":       "10.1.8.222:5060",
+  "providers": [
+    { "name": "zambia-a",     "endpoint": "10.13.96.10:5060", "prefixes": ["+260"] },
+    { "name": "zambia-b",     "endpoint": "10.13.96.11:5060", "prefixes": ["+260"] },
+    { "name": "south-africa", "endpoint": "10.13.96.20:5060", "prefixes": ["+27"]  },
+    { "name": "namibia",      "endpoint": "10.13.96.30:5060", "prefixes": ["+264"] },
+    { "name": "botswana",     "endpoint": "10.13.96.40:5060", "prefixes": ["+267"] },
+    { "name": "default",      "endpoint": "10.13.96.50:5060", "prefixes": ["*"]    }
+  ],
+  "mediaProxy": {
+    "url":       "http://127.0.0.1:8086",
+    "authToken": "REPLACE_ME"
+  }
+}
