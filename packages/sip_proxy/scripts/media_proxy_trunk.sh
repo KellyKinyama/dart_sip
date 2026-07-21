@@ -10,15 +10,19 @@
 #       pbx_multi_provider_anchor_trunk    (the ELF binary)
 #       media_proxy_trunk.sh               (this file)
 #       providers.json                     (fleet config)
-#       recorder.log                       (current log)
-#       logs/                              (rotated logs)
+#       recorder_trunk.log                 (current log)
+#       logs_trunk/                        (rotated logs)
+#
+# Note: the anchor daemon (media_proxy.service) shares this working
+# directory but writes to recorder.log / logs/, so the two services
+# don't clobber each other's output on restart.
 
 # Set the working directory
 cd /usr/src/media_proxy
 
 # --- Configuration ---
-LOG_FILE="recorder.log"
-LOGS_DIR="logs"
+LOG_FILE="recorder_trunk.log"
+LOGS_DIR="logs_trunk"
 CONFIG_FILE="providers.json"
 BINARY="./pbx_multi_provider_anchor_trunk"
 
