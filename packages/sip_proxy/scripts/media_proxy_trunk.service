@@ -1,0 +1,11 @@
+[Unit]
+Description=PBX <-> multi-provider anchored SIP trunk (media_proxy)
+
+[Service]
+ExecStart=/usr/src/media_proxy/media_proxy_trunk.sh
+Restart=on-failure
+RestartSec=10
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
