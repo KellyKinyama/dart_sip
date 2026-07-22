@@ -712,11 +712,7 @@ final class _MediaProxyClient {
     required String fromTag,
     required String sdp,
   }) async {
-    final body = jsonEncode({
-      'callId': callId,
-      'fromTag': fromTag,
-      'sdp': sdp,
-    });
+    final body = jsonEncode({'callId': callId, 'fromTag': fromTag, 'sdp': sdp});
     final resp = await _post('/anchor/offer', body);
     return resp['rewrittenSdp'] as String;
   }
@@ -833,10 +829,13 @@ Future<_Config> _loadConfig(List<String> argv) async {
     throw _CliError('at least one provider must be configured');
   }
   // Guard against a lone catch-all with no real routing intent.
-  if (base.providers.every((p) => p.prefixes.length == 1 &&
-      p.prefixes.single == '*')) {
-    stderr.writeln('[warn] no explicit prefixes configured — every outbound '
-        'call will hit the catch-all provider');
+  if (base.providers.every(
+    (p) => p.prefixes.length == 1 && p.prefixes.single == '*',
+  )) {
+    stderr.writeln(
+      '[warn] no explicit prefixes configured — every outbound '
+      'call will hit the catch-all provider',
+    );
   }
 
   return _Config(
@@ -987,7 +986,7 @@ Endpoint _parseEndpoint(String s, {required int defaultPort}) {
   final port = i < 0
       ? defaultPort
       : (int.tryParse(s.substring(i + 1)) ??
-          (throw _CliError('bad port in "$s"')));
+            (throw _CliError('bad port in "$s"')));
   return Endpoint(
     address: InternetAddress(host),
     port: port,
