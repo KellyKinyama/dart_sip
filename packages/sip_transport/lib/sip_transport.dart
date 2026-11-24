@@ -3,6 +3,7 @@
 /// later phase.
 library;
 
+export 'src/demux.dart';
 export 'src/endpoint.dart';
 export 'src/inbound.dart';
 export 'src/stream_framer.dart';
