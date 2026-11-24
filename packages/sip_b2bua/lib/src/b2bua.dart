@@ -185,8 +185,7 @@ typedef B2buaBodyRewriter =
 /// Out of scope (follow-up phase): callee-initiated CANCEL bridging
 /// before INVITE is answered (in practice the B-leg INVITE absorbs
 /// the cancel via its 487 final, which is already mirrored),
-/// target-refresh from response Contact, OPTIONS keep-alive,
-/// TCP / TLS.
+/// target-refresh from response Contact, OPTIONS keep-alive.
 final class B2bua {
   B2bua({
     required this.aTransport,
@@ -210,8 +209,23 @@ final class B2bua {
        _scheduler = scheduler,
        _timers = timers,
        _clock = clock {
+    final SipTransport aIngress;
+    final SipTransport bIngress;
+    if (identical(aTransport, bTransport)) {
+      final demux = SipTransportDemux<_Leg>(
+        inner: aTransport,
+        router: _routeSharedTransport,
+        onError: onError,
+      );
+      _demux = demux;
+      aIngress = demux.lane(_Leg.a);
+      bIngress = demux.lane(_Leg.b);
+    } else {
+      aIngress = aTransport;
+      bIngress = bTransport;
+    }
     aUac = TransactionalUacRunner(
-      transport: aTransport,
+      transport: aIngress,
       localContact: aLocalContact,
       scheduler: _scheduler,
       timers: _timers,
@@ -219,7 +233,7 @@ final class B2bua {
       onError: onError,
     );
     bUac = TransactionalUacRunner(
-      transport: bTransport,
+      transport: bIngress,
       localContact: bLocalContact,
       scheduler: _scheduler,
       timers: _timers,
@@ -227,7 +241,7 @@ final class B2bua {
       onError: onError,
     );
     aUas = TransactionalUasRunner(
-      transport: aTransport,
+      transport: aIngress,
       dialogStore: _aDialogStore,
       localContact: aLocalContact,
       scheduler: _scheduler,
@@ -238,7 +252,7 @@ final class B2bua {
       onError: onError,
     );
     bUas = TransactionalUasRunner(
-      transport: bTransport,
+      transport: bIngress,
       dialogStore: _bDialogStore,
       localContact: bLocalContact,
       scheduler: _scheduler,
@@ -249,6 +263,12 @@ final class B2bua {
   }
 
   final SipTransport aTransport;
+
+  /// Transport for the B-leg. Pass the same instance as [aTransport]
+  /// to run both legs on one socket (NAT-friendly: phones see a
+  /// single PBX address). Requests are then split per dialog: the
+  /// B side gets requests for its own dialogs, the A side gets
+  /// everything else.
   final SipTransport bTransport;
   final NameAddr aLocalContact;
   final NameAddr bLocalContact;
@@ -294,10 +314,20 @@ final class B2bua {
   var _started = false;
   var _stopped = false;
 
+  // Shared-transport mode only (aTransport identical to bTransport).
+  SipTransportDemux<_Leg>? _demux;
+
+  // Top-Via branches of requests already routed to the B side, so
+  // retransmissions keep reaching the B-side server transaction after
+  // the dialog itself is gone (e.g. a repeated BYE).
+  final Set<String> _bSideBranches = <String>{};
+  static const _maxRememberedBranches = 4096;
+
   Future<void> start() async {
     if (_started) throw StateError('B2bua already started');
     if (_stopped) throw StateError('B2bua already stopped');
     _started = true;
+    _demux?.start();
     aUac.start();
     bUac.start();
     await aUas.start();
@@ -311,6 +341,40 @@ final class B2bua {
     await bUas.stop();
     await aUac.stop();
     await bUac.stop();
+    await _demux?.stop();
+  }
+
+  Iterable<_Leg> _routeSharedTransport(InboundSipMessage inbound) {
+    final msg = inbound.message;
+    if (msg is! SipRequest) return _Leg.values;
+    final vias = msg.parseVias();
+    final branch = vias.isEmpty ? null : vias.first.branch;
+    if (branch != null && _bSideBranches.contains(branch)) {
+      return const [_Leg.b];
+    }
+    if (_isBDialogRequest(msg)) {
+      if (branch != null) {
+        _bSideBranches.add(branch);
+        if (_bSideBranches.length > _maxRememberedBranches) {
+          _bSideBranches.remove(_bSideBranches.first);
+        }
+      }
+      return const [_Leg.b];
+    }
+    return const [_Leg.a];
+  }
+
+  bool _isBDialogRequest(SipRequest req) {
+    try {
+      final callId = req.callId;
+      final toTag = req.parseTo().tag;
+      final fromTag = req.parseFrom().tag;
+      if (callId == null || toTag == null || fromTag == null) return false;
+      final id = DialogId(callId: callId, localTag: toTag, remoteTag: fromTag);
+      return _bDialogStore.get(id) != null;
+    } on SipParseError {
+      return false;
+    }
   }
 
   /// A-leg Call-IDs whose INVITE is still being routed or ringing.
@@ -1271,3 +1335,5 @@ final class _InviteJob {
   /// real failure, so it never becomes the A-leg's final response.
   final Set<UacInviteHandle> expired = <UacInviteHandle>{};
 }
+
+enum _Leg { a, b }

@@ -1548,4 +1548,92 @@ void main() {
       });
     });
   });
+
+  group('B2bua on one shared transport', () {
+    late _FakeTransport t;
+    late B2bua b2bua;
+
+    setUp(() async {
+      t = _FakeTransport(localEndpoint: _aLocalEp, defaultPeer: _aPeerEp);
+      b2bua = B2bua(
+        aTransport: t,
+        bTransport: t,
+        aLocalContact: _aContact,
+        bLocalContact: _aContact,
+        routeInvite: (_) async => B2buaRoute(
+          destination: _bPeerEp,
+          requestUri: SipUri.parse('sip:bob@192.0.2.20:5060'),
+          to: NameAddr.parse('<sip:bob@192.0.2.20:5060>'),
+        ),
+      );
+      await b2bua.start();
+    });
+
+    tearDown(() async {
+      await b2bua.stop();
+      await t.close();
+    });
+
+    List<SipMessage> sentTo(Endpoint dest) => t.sent
+        .where((m) => m.dest == dest)
+        .map((m) => _parser.parse(m.bytes))
+        .toList();
+
+    Future<SipRequest> establish() async {
+      t.receive(_aLegInvite());
+      await _pump();
+      final bInvite = sentTo(
+        _bPeerEp,
+      ).whereType<SipRequest>().singleWhere((r) => r.method == 'INVITE');
+      t.receive(
+        _build200ForBLegInvite(bInvite, toTag: 'bob-tag'),
+        from: _bPeerEp,
+      );
+      await _pump();
+      return bInvite;
+    }
+
+    test('callee BYE reaches the B side, retransmissions stay there', () async {
+      final bInvite = await establish();
+      final bye = _bLegByeFromCallee(bInvite, calleeTag: 'bob-tag');
+
+      t.receive(bye, from: _bPeerEp);
+      await _pump();
+      final byeToCaller = sentTo(
+        _aPeerEp,
+      ).whereType<SipRequest>().singleWhere((r) => r.method == 'BYE');
+      t.receive(_build200ForBLegRequest(byeToCaller), from: _aPeerEp);
+      await _pump();
+
+      // Retransmitted after the dialog is gone: still the B-side
+      // server transaction's job, so no 481 from the A side.
+      t.receive(bye, from: _bPeerEp);
+      await _pump();
+
+      final toCallee = sentTo(_bPeerEp)
+          .whereType<SipResponse>()
+          .where((r) => r.parseCSeq().method == 'BYE')
+          .map((r) => r.statusCode)
+          .toList();
+      expect(toCallee, isNotEmpty);
+      expect(toCallee, everyElement(200));
+    });
+
+    test('caller BYE is bridged to the callee', () async {
+      await establish();
+      final aLeg200 = sentTo(
+        _aPeerEp,
+      ).whereType<SipResponse>().firstWhere((r) => r.statusCode == 200);
+
+      t.receive(_aLegByeFor200(aLeg200));
+      await _pump();
+
+      expect(
+        sentTo(
+          _bPeerEp,
+        ).whereType<SipRequest>().where((r) => r.method == 'BYE'),
+        hasLength(1),
+      );
+    });
+  });
 }
