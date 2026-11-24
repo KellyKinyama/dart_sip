@@ -12,16 +12,23 @@ import 'package:sip_uas/sip_uas.dart';
 const _parser = SipParser();
 const _magicCookie = 'z9hG4bK';
 
+/// Result of a [B2buaRouteFn]: dial one target ([B2buaRoute]), dial
+/// several ([B2buaFork]), or answer the A-leg directly
+/// ([B2buaReject]). A `null` result rejects the A-leg with 404.
+sealed class B2buaRouteResult {
+  const B2buaRouteResult();
+}
+
 /// The B-leg target the [B2bua] should dial in response to an inbound
-/// A-leg INVITE. Returned by a [B2buaRouteFn]; `null` means "no route
-/// — reject the A-leg INVITE with 404".
+/// A-leg INVITE.
 @immutable
-final class B2buaRoute {
+final class B2buaRoute extends B2buaRouteResult {
   const B2buaRoute({
     required this.destination,
     required this.requestUri,
     required this.to,
     this.from,
+    this.ringTimeout,
   });
 
   /// Network endpoint the B-leg INVITE should be sent to.
@@ -38,11 +45,78 @@ final class B2buaRoute {
   /// the B2BUA falls back to [B2bua.b2buaFrom], then to
   /// `<sip:b2bua@localhost>`. The UAC runner stamps a fresh tag.
   final NameAddr? from;
+
+  /// No-answer timeout for this target. When it expires the B-leg is
+  /// CANCELled. Used alone, it bounds the whole call attempt and the
+  /// A-leg gets [B2bua.noAnswerStatus]. Inside a [B2buaFork] it bounds
+  /// only this target, and the fork moves on. Falls back to
+  /// [B2bua.ringTimeout] when used alone.
+  final Duration? ringTimeout;
 }
 
-/// Route resolver: maps an inbound A-leg INVITE to a B-leg target.
+/// Answer the A-leg INVITE with a final non-2xx response instead of
+/// dialling anything. Use it for authentication challenges (401/407
+/// with a `WWW-Authenticate` / `Proxy-Authenticate` header), 403, 480,
+/// 486 and similar policy decisions.
+@immutable
+final class B2buaReject extends B2buaRouteResult {
+  const B2buaReject(
+    this.statusCode,
+    this.reasonPhrase, {
+    this.extraHeaders = const <MapEntry<String, String>>[],
+  }) : assert(
+         statusCode >= 300 && statusCode < 700,
+         'reject status must be a final non-2xx code',
+       );
+
+  final int statusCode;
+  final String reasonPhrase;
+  final List<MapEntry<String, String>> extraHeaders;
+}
+
+/// How a [B2buaFork] dials its targets.
+enum B2buaForkMode {
+  /// Ring every target at once. The first 2xx wins and the rest are
+  /// CANCELled. A late 2xx from a losing target is ACKed and then
+  /// released with BYE.
+  parallel,
+
+  /// Ring targets one after another until one answers. A 6xx stops
+  /// the hunt.
+  sequential,
+}
+
+/// Dial several B-leg targets for one A-leg INVITE (ring groups,
+/// multi-device extensions, trunk failover).
+///
+/// If nobody answers, the A-leg gets the best final response (6xx
+/// first, then the lowest status class, ties going to the first
+/// received). If the fork-wide [ringTimeout] (or [B2bua.ringTimeout])
+/// expires first, every pending target is CANCELled and the A-leg gets
+/// [B2bua.noAnswerStatus].
+@immutable
+final class B2buaFork extends B2buaRouteResult {
+  B2buaFork({
+    required List<B2buaRoute> targets,
+    this.mode = B2buaForkMode.parallel,
+    this.ringTimeout,
+  }) : targets = List<B2buaRoute>.unmodifiable(targets) {
+    if (this.targets.isEmpty) {
+      throw ArgumentError.value(targets, 'targets', 'must not be empty');
+    }
+  }
+
+  final List<B2buaRoute> targets;
+  final B2buaForkMode mode;
+
+  /// Overall no-answer timeout for the whole fork.
+  final Duration? ringTimeout;
+}
+
+/// Route resolver: maps an inbound A-leg INVITE to what the B2BUA
+/// should do with it.
 typedef B2buaRouteFn =
-    FutureOr<B2buaRoute?> Function(InboundSipMessage inbound);
+    FutureOr<B2buaRouteResult?> Function(InboundSipMessage inbound);
 
 /// Which side of a B2BUA dialog a body belongs to.
 enum B2buaBodyPhase {
@@ -100,6 +174,13 @@ typedef B2buaBodyRewriter =
 ///   * B-leg re-INVITE / UPDATE (callee-initiated session refresh)
 ///     → mirrored on the A-leg with the same rules.
 ///   * No route → 404 on the A-leg; setup / transport failure → 500.
+///   * [B2buaReject] → the given final status and headers on the
+///     A-leg (e.g. a 407 digest challenge), no B-leg.
+///   * [B2buaFork] → several B-legs, rung in parallel or in sequence.
+///   * Ring timeouts ([ringTimeout], [B2buaRoute.ringTimeout],
+///     [B2buaFork.ringTimeout]) CANCEL unanswered B-legs; the A-leg
+///     gets [noAnswerStatus]. [cancelPending] does the same on demand
+///     and answers the A-leg with 487.
 ///
 /// Out of scope (follow-up phase): callee-initiated CANCEL bridging
 /// before INVITE is answered (in practice the B-leg INVITE absorbs
@@ -121,6 +202,9 @@ final class B2bua {
     this.b2buaFrom,
     this.onError,
     this.bodyRewriter,
+    this.ringTimeout,
+    this.noAnswerStatus = 480,
+    this.noAnswerReason = 'Temporarily Unavailable',
   }) : _aDialogStore = aDialogStore ?? InMemoryDialogStore(),
        _bDialogStore = bDialogStore ?? InMemoryDialogStore(),
        _scheduler = scheduler,
@@ -173,6 +257,14 @@ final class B2bua {
   final void Function(Object error, StackTrace stack)? onError;
   final B2buaBodyRewriter? bodyRewriter;
 
+  /// Default no-answer timeout for each A-leg INVITE. `null` means
+  /// ring until the callee or the transaction layer gives up.
+  final Duration? ringTimeout;
+
+  /// Final response sent to the A-leg when a ring timeout expires.
+  final int noAnswerStatus;
+  final String noAnswerReason;
+
   final DialogStore _aDialogStore;
   final DialogStore _bDialogStore;
   final Scheduler _scheduler;
@@ -191,8 +283,8 @@ final class B2bua {
   TransactionalUacRunner get uac => bUac;
 
   // In-progress A-leg INVITEs, keyed by A-leg Call-ID. Lets CANCEL
-  // on the A-leg find the matching B-leg INVITE handle.
-  final Map<String, UacInviteHandle> _pendingByACallId = {};
+  // on the A-leg (or [cancelPending]) reach every B-leg attempt.
+  final Map<String, _PendingInvite> _pendingByACallId = {};
 
   // Confirmed bridges, keyed by both A-side and B-side DialogId.
   // Lets a mid-dialog BYE from either leg find its peer.
@@ -221,6 +313,20 @@ final class B2bua {
     await bUac.stop();
   }
 
+  /// A-leg Call-IDs whose INVITE is still being routed or ringing.
+  Iterable<String> get pendingCallIds => _pendingByACallId.keys;
+
+  /// CANCEL every B-leg attempt for the unanswered A-leg INVITE with
+  /// [aCallId]. The A-leg then gets `487 Request Terminated`. Returns
+  /// `false` when no such INVITE is pending.
+  Future<bool> cancelPending(String aCallId) async {
+    final pending = _pendingByACallId[aCallId];
+    if (pending == null) return false;
+    pending.cancelled = true;
+    await pending.cancelAll(onError);
+    return true;
+  }
+
   // ---------------- A-leg INVITE handler ----------------
 
   Future<UasReply> _onAInvite(
@@ -229,98 +335,318 @@ final class B2bua {
   ) async {
     final inviteReq = inbound.message as SipRequest;
     final aCallId = inviteReq.callId!;
-    final aDestination = inbound.source;
-    final B2buaRoute? route;
+    // Registered before routing so a CANCEL that races the route
+    // lookup is not answered with 481.
+    final pending = _PendingInvite();
+    _pendingByACallId[aCallId] = pending;
+    ScheduledTask? noAnswerTimer;
     try {
-      route = await routeInvite(inbound);
-    } catch (e, st) {
-      onError?.call(e, st);
-      return UasReply.status(500, 'Server Internal Error');
-    }
-    if (route == null) {
-      return UasReply.status(404, 'Not Found');
-    }
+      final B2buaRouteResult? decision;
+      try {
+        decision = await routeInvite(inbound);
+      } catch (e, st) {
+        onError?.call(e, st);
+        return UasReply.status(500, 'Server Internal Error');
+      }
+      if (pending.cancelled) {
+        return UasReply.status(487, 'Request Terminated');
+      }
 
-    try {
-      await ctx.sendProvisional(UasReply.trying());
-    } catch (e, st) {
-      onError?.call(e, st);
-    }
+      final List<B2buaRoute> targets;
+      final B2buaForkMode mode;
+      final Duration? overallTimeout;
+      final bool isFork;
+      switch (decision) {
+        case null:
+          return UasReply.status(404, 'Not Found');
+        case B2buaReject(
+          :final statusCode,
+          :final reasonPhrase,
+          :final extraHeaders,
+        ):
+          return UasReply.status(
+            statusCode,
+            reasonPhrase,
+            extraHeaders: extraHeaders,
+          );
+        case B2buaRoute():
+          targets = [decision];
+          mode = B2buaForkMode.sequential;
+          overallTimeout = decision.ringTimeout ?? ringTimeout;
+          isFork = false;
+        case B2buaFork():
+          targets = decision.targets;
+          mode = decision.mode;
+          overallTimeout = decision.ringTimeout ?? ringTimeout;
+          isFork = true;
+      }
 
-    final body = inviteReq.bodyBytes();
-    final contentType = inviteReq.firstHeader('content-type')?.value().trim();
-    final rewrittenBody = await _maybeRewrite(
-      body,
-      contentType,
-      aCallId,
-      B2buaBodyPhase.aOfferToB,
-    );
+      try {
+        await ctx.sendProvisional(UasReply.trying());
+      } catch (e, st) {
+        onError?.call(e, st);
+      }
+
+      final contentType = inviteReq.firstHeader('content-type')?.value().trim();
+      final job = _InviteJob(
+        ctx: ctx,
+        pending: pending,
+        aCallId: aCallId,
+        aDestination: inbound.source,
+        body: await _maybeRewrite(
+          inviteReq.bodyBytes(),
+          contentType,
+          aCallId,
+          B2buaBodyPhase.aOfferToB,
+        ),
+        contentType: contentType,
+        isFork: isFork,
+      );
+
+      if (overallTimeout != null) {
+        noAnswerTimer = _scheduler.schedule(overallTimeout, () {
+          pending.timedOut = true;
+          unawaited(pending.cancelAll(onError));
+        });
+      }
+
+      return switch (mode) {
+        B2buaForkMode.parallel => await _ringParallel(job, targets),
+        B2buaForkMode.sequential => await _ringSequential(job, targets),
+      };
+    } finally {
+      noAnswerTimer?.cancel();
+      _pendingByACallId.remove(aCallId);
+    }
+  }
+
+  /// Send one B-leg INVITE and wire provisional mirroring and the
+  /// per-target ring timeout. Returns `null` if the INVITE could not
+  /// be sent.
+  Future<UacInviteHandle?> _startLeg(_InviteJob job, B2buaRoute target) async {
     final outReq = OutboundRequest(
       method: 'INVITE',
-      requestUri: route.requestUri,
-      from: route.from ?? b2buaFrom ?? _defaultFrom,
-      to: route.to,
-      body: rewrittenBody,
-      contentType: contentType,
+      requestUri: target.requestUri,
+      from: target.from ?? b2buaFrom ?? _defaultFrom,
+      to: target.to,
+      body: job.body,
+      contentType: job.contentType,
     );
-
-    final UacInviteHandle bHandle;
+    final UacInviteHandle handle;
     try {
-      bHandle = await bUac.invite(outReq, route.destination);
+      handle = await bUac.invite(outReq, target.destination);
     } catch (e, st) {
       onError?.call(e, st);
-      return UasReply.status(500, 'Server Internal Error');
+      return null;
     }
-    _pendingByACallId[aCallId] = bHandle;
+    job.pending.handles.add(handle);
 
-    final sub = bHandle.responses.listen((rsp) {
+    handle.responses.listen((rsp) {
       final code = rsp.statusCode;
       if (code <= 100 || code >= 200) return;
-      ctx.sendProvisional(UasReply.status(code, rsp.reasonPhrase)).catchError((
-        Object e,
-        StackTrace st,
-      ) {
-        onError?.call(e, st);
-      });
+      // A ring group would otherwise relay one 180 per device.
+      if (job.isFork && !job.mirroredProvisionals.add(code)) return;
+      job.ctx
+          .sendProvisional(UasReply.status(code, rsp.reasonPhrase))
+          .catchError((Object e, StackTrace st) {
+            onError?.call(e, st);
+          });
     });
 
-    try {
-      final fin = await bHandle.finalResponse;
+    final targetTimeout = target.ringTimeout;
+    final targetTimer = job.isFork && targetTimeout != null
+        ? _scheduler.schedule(targetTimeout, () {
+            job.expired.add(handle);
+            unawaited(_cancelLeg(handle));
+          })
+        : null;
+    void cleanup() {
+      targetTimer?.cancel();
+      job.pending.handles.remove(handle);
+    }
+
+    unawaited(
+      handle.finalResponse.then(
+        (_) => cleanup(),
+        onError: (Object _) => cleanup(),
+      ),
+    );
+    return handle;
+  }
+
+  Future<UasReply> _ringSequential(
+    _InviteJob job,
+    List<B2buaRoute> targets,
+  ) async {
+    final failures = <SipResponse>[];
+    for (final target in targets) {
+      if (job.pending.stopped) break;
+      final handle = await _startLeg(job, target);
+      if (handle == null) continue;
+      if (job.pending.stopped) await _cancelLeg(handle);
+      final SipResponse fin;
+      try {
+        fin = await handle.finalResponse;
+      } catch (e, st) {
+        onError?.call(e, st);
+        continue;
+      }
+      final code = fin.statusCode;
+      if (code >= 200 && code < 300) return _answer(job, handle, fin);
+      if (!job.expired.contains(handle)) failures.add(fin);
+      if (code >= 600) break;
+    }
+    return _failureReply(job, failures);
+  }
+
+  Future<UasReply> _ringParallel(
+    _InviteJob job,
+    List<B2buaRoute> targets,
+  ) async {
+    final handles = <UacInviteHandle>[];
+    for (final target in targets) {
+      final handle = await _startLeg(job, target);
+      if (handle != null) handles.add(handle);
+    }
+    if (handles.isEmpty) {
+      return UasReply.status(500, 'Server Internal Error');
+    }
+
+    final done = Completer<UasReply>();
+    final failures = <SipResponse>[];
+    var outstanding = handles.length;
+    var answered = false;
+
+    Future<void> onFinal(UacInviteHandle handle, SipResponse fin) async {
       final code = fin.statusCode;
       if (code >= 200 && code < 300) {
-        try {
-          await bHandle.ack();
-        } catch (e, st) {
-          onError?.call(e, st);
+        if (answered || done.isCompleted) {
+          await _releaseLoser(handle);
+          return;
         }
-        final bDialog = bHandle.dialog;
-        if (bDialog != null) {
-          final bridge = _BridgedCall(
-            aDialog: ctx.dialog,
-            bDialog: bDialog,
-            aDestination: aDestination,
-            bDestination: bHandle.ctx.destination,
-          );
-          _confirmedByADialogId[ctx.dialog.id] = bridge;
-          _confirmedByBDialogId[bDialog.id] = bridge;
-        }
-        final ct = fin.firstHeader('content-type')?.value().trim();
-        final answerBody = await _maybeRewrite(
-          fin.bodyBytes(),
-          ct,
-          aCallId,
-          B2buaBodyPhase.bAnswerToA,
-        );
-        return UasReply.ok(body: answerBody, contentType: ct);
+        answered = true;
+        unawaited(job.pending.cancelAll(onError));
+        done.complete(await _answer(job, handle, fin));
+        return;
       }
-      return UasReply.status(code, fin.reasonPhrase);
+      if (!job.expired.contains(handle)) failures.add(fin);
+      if (code >= 600 && !answered && !done.isCompleted) {
+        unawaited(job.pending.cancelAll(onError));
+        done.complete(UasReply.status(code, fin.reasonPhrase));
+      }
+    }
+
+    void settle() {
+      outstanding--;
+      if (outstanding == 0 && !answered && !done.isCompleted) {
+        done.complete(_failureReply(job, failures));
+      }
+    }
+
+    for (final handle in handles) {
+      unawaited(
+        handle.finalResponse
+            .then<void>((fin) => onFinal(handle, fin))
+            .catchError((Object e, StackTrace st) => onError?.call(e, st))
+            .whenComplete(settle),
+      );
+    }
+    return done.future;
+  }
+
+  /// ACK the winning 2xx, record the bridge, and build the A-leg 200.
+  Future<UasReply> _answer(
+    _InviteJob job,
+    UacInviteHandle handle,
+    SipResponse fin,
+  ) async {
+    try {
+      await handle.ack();
     } catch (e, st) {
       onError?.call(e, st);
-      return UasReply.status(500, 'Server Internal Error');
-    } finally {
-      _pendingByACallId.remove(aCallId);
-      await sub.cancel();
     }
+    final bDialog = handle.dialog;
+    if (bDialog != null) {
+      final bridge = _BridgedCall(
+        aDialog: job.ctx.dialog,
+        bDialog: bDialog,
+        aDestination: job.aDestination,
+        bDestination: handle.ctx.destination,
+      );
+      _confirmedByADialogId[job.ctx.dialog.id] = bridge;
+      _confirmedByBDialogId[bDialog.id] = bridge;
+    }
+    final ct = fin.firstHeader('content-type')?.value().trim();
+    final answerBody = await _maybeRewrite(
+      fin.bodyBytes(),
+      ct,
+      job.aCallId,
+      B2buaBodyPhase.bAnswerToA,
+    );
+    return UasReply.ok(body: answerBody, contentType: ct);
+  }
+
+  /// A forked target answered after another target won: ACK its 2xx
+  /// (RFC 3261 §13.2.2.4) and hang it up straight away.
+  Future<void> _releaseLoser(UacInviteHandle handle) async {
+    try {
+      await handle.ack();
+    } catch (e, st) {
+      onError?.call(e, st);
+    }
+    final dialog = handle.dialog;
+    if (dialog == null) return;
+    try {
+      await _sendInDialogNonInvite(
+        transport: bTransport,
+        manager: bUac.manager,
+        dialog: dialog,
+        localContact: bLocalContact,
+        destination: handle.ctx.destination,
+        method: 'BYE',
+      );
+    } catch (e, st) {
+      onError?.call(e, st);
+    } finally {
+      dialog.terminate();
+      _bDialogStore.remove(dialog.id);
+    }
+  }
+
+  Future<void> _cancelLeg(UacInviteHandle handle) async {
+    try {
+      await handle.cancel();
+    } catch (e, st) {
+      onError?.call(e, st);
+    }
+  }
+
+  UasReply _failureReply(_InviteJob job, List<SipResponse> failures) {
+    if (job.pending.cancelled) {
+      return UasReply.status(487, 'Request Terminated');
+    }
+    if (job.pending.timedOut || (failures.isEmpty && job.expired.isNotEmpty)) {
+      return UasReply.status(noAnswerStatus, noAnswerReason);
+    }
+    if (failures.isEmpty) {
+      return UasReply.status(500, 'Server Internal Error');
+    }
+    final best = _bestFailure(failures);
+    return UasReply.status(best.statusCode, best.reasonPhrase);
+  }
+
+  /// RFC 3261 §16.7-style choice among final non-2xx responses: the
+  /// first 6xx, otherwise the lowest status class, ties going to the
+  /// earliest response.
+  static SipResponse _bestFailure(List<SipResponse> failures) {
+    SipResponse? best;
+    for (final r in failures) {
+      if (r.statusCode >= 600) return r;
+      if (best == null || r.statusCode ~/ 100 < best.statusCode ~/ 100) {
+        best = r;
+      }
+    }
+    return best!;
   }
 
   // ---------------- A-leg in-dialog (caller → callee) ----------------
@@ -354,15 +680,12 @@ final class B2bua {
       return UasReply.status(405, 'Method Not Allowed');
     }
     final callId = req.callId;
-    final bHandle = callId == null ? null : _pendingByACallId[callId];
-    if (bHandle == null) {
+    final pending = callId == null ? null : _pendingByACallId[callId];
+    if (pending == null) {
       return UasReply.status(481, 'Call/Transaction Does Not Exist');
     }
-    try {
-      await bHandle.cancel();
-    } catch (e, st) {
-      onError?.call(e, st);
-    }
+    pending.cancelled = true;
+    await pending.cancelAll(onError);
     return UasReply.ok();
   }
 
@@ -896,4 +1219,55 @@ final class _PeerRoute {
   final NameAddr localContact;
   final Endpoint destination;
   final _BridgedCall bridge;
+}
+
+/// B-leg attempts for one unanswered A-leg INVITE.
+final class _PendingInvite {
+  final Set<UacInviteHandle> handles = <UacInviteHandle>{};
+
+  /// The caller CANCELled, or [B2bua.cancelPending] was called.
+  var cancelled = false;
+
+  /// The overall ring timeout expired.
+  var timedOut = false;
+
+  bool get stopped => cancelled || timedOut;
+
+  Future<void> cancelAll(void Function(Object, StackTrace)? onError) async {
+    for (final handle in handles.toList()) {
+      try {
+        await handle.cancel();
+      } catch (e, st) {
+        onError?.call(e, st);
+      }
+    }
+  }
+}
+
+/// Per-INVITE state shared by the sequential and parallel ringers.
+final class _InviteJob {
+  _InviteJob({
+    required this.ctx,
+    required this.pending,
+    required this.aCallId,
+    required this.aDestination,
+    required this.body,
+    required this.contentType,
+    required this.isFork,
+  });
+
+  final UasInviteContext ctx;
+  final _PendingInvite pending;
+  final String aCallId;
+  final Endpoint aDestination;
+  final Uint8List body;
+  final String? contentType;
+  final bool isFork;
+
+  /// Provisional codes already relayed to the A-leg (forks only).
+  final Set<int> mirroredProvisionals = <int>{};
+
+  /// Targets cancelled by their own ring timeout. Their 487 is not a
+  /// real failure, so it never becomes the A-leg's final response.
+  final Set<UacInviteHandle> expired = <UacInviteHandle>{};
 }

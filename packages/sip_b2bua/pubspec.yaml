@@ -23,4 +23,6 @@ dependencies:
 
 dev_dependencies:
   lints: ^5.0.0
+  sip_testnet:
+    path: ../sip_testnet
   test: ^1.25.0

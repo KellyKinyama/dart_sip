@@ -5,6 +5,7 @@ import 'dart:typed_data';
 
 import 'package:sip_b2bua/sip_b2bua.dart';
 import 'package:sip_core/sip_core.dart';
+import 'package:sip_testnet/sip_testnet.dart';
 import 'package:sip_transport/sip_transport.dart';
 import 'package:test/test.dart';
 
@@ -1206,6 +1207,345 @@ void main() {
           .whereType<SipResponse>()
           .firstWhere((r) => r.parseCSeq().method == 'NOTIFY');
       expect(bNotify400.statusCode, 400);
+    });
+  });
+
+  group('B2bua routing decisions', () {
+    late _FakeTransport aT;
+    late _FakeTransport bT;
+    late FakeScheduler sched;
+    B2bua? b2bua;
+
+    final peer1 = Endpoint(
+      address: InternetAddress('192.0.2.21'),
+      port: 5060,
+      protocol: TransportProtocol.udp,
+    );
+    final peer2 = Endpoint(
+      address: InternetAddress('192.0.2.22'),
+      port: 5060,
+      protocol: TransportProtocol.udp,
+    );
+
+    B2buaRoute to(Endpoint ep, {Duration? ringTimeout}) => B2buaRoute(
+      destination: ep,
+      requestUri: SipUri.parse('sip:bob@${ep.address.address}:5060'),
+      to: NameAddr.parse('<sip:bob@b2bua.test>'),
+      ringTimeout: ringTimeout,
+    );
+
+    Future<void> start(B2buaRouteFn route, {Duration? ringTimeout}) async {
+      b2bua = B2bua(
+        aTransport: aT,
+        bTransport: bT,
+        aLocalContact: _aContact,
+        bLocalContact: _bContact,
+        routeInvite: route,
+        scheduler: sched,
+        ringTimeout: ringTimeout,
+      );
+      await b2bua!.start();
+    }
+
+    List<SipResponse> aResponses(bool Function(int code) where) => aT.sent
+        .map((m) => _parser.parse(m.bytes))
+        .whereType<SipResponse>()
+        .where((r) => where(r.statusCode))
+        .toList();
+
+    List<SipResponse> aFinals() => aResponses((c) => c >= 200);
+
+    // Distinct B-leg INVITEs (retransmissions share a branch).
+    List<SipRequest> bInvites([Endpoint? dest]) {
+      final seen = <String>{};
+      return bT.sent
+          .where((m) => dest == null || m.dest == dest)
+          .map((m) => _parser.parse(m.bytes))
+          .whereType<SipRequest>()
+          .where(
+            (r) =>
+                r.method == 'INVITE' && seen.add(r.parseVias().first.branch!),
+          )
+          .toList();
+    }
+
+    List<SipRequest> bRequestsFor(SipRequest invite, String method) => bT.sent
+        .map((m) => _parser.parse(m.bytes))
+        .whereType<SipRequest>()
+        .where((r) => r.method == method && r.callId == invite.callId)
+        .toList();
+
+    void respond(SipRequest invite, int code, String reason, String tag) {
+      bT.receive(
+        code >= 200 && code < 300
+            ? _build200ForBLegInvite(invite, toTag: tag)
+            : _buildNonFinalForBLegInvite(
+                invite,
+                code: code,
+                reason: reason,
+                toTag: tag,
+              ),
+      );
+    }
+
+    setUp(() {
+      aT = _FakeTransport(localEndpoint: _aLocalEp, defaultPeer: _aPeerEp);
+      bT = _FakeTransport(localEndpoint: _bLocalEp, defaultPeer: _bPeerEp);
+      sched = FakeScheduler();
+    });
+
+    tearDown(() async {
+      await b2bua?.stop();
+      b2bua = null;
+      await aT.close();
+      await bT.close();
+    });
+
+    test('B2buaReject answers the A-leg with its status and headers', () async {
+      await start(
+        (_) => const B2buaReject(
+          407,
+          'Proxy Authentication Required',
+          extraHeaders: [
+            MapEntry('Proxy-Authenticate', 'Digest realm="pbx", nonce="n1"'),
+          ],
+        ),
+      );
+
+      aT.receive(_aLegInvite());
+      await _pump();
+
+      expect(bT.sent, isEmpty);
+      final fin = aFinals().single;
+      expect(fin.statusCode, 407);
+      expect(fin.parseProxyAuthenticates().single.params['realm'], 'pbx');
+    });
+
+    test(
+      'ring timeout CANCELs the B-leg and answers the A-leg with 480',
+      () async {
+        await start((_) => to(peer1), ringTimeout: const Duration(seconds: 5));
+        aT.receive(_aLegInvite());
+        await _pump();
+        final invite = bInvites().single;
+        respond(invite, 180, 'Ringing', 't1');
+        await _pump();
+        expect(aFinals(), isEmpty);
+
+        sched.advance(const Duration(seconds: 5));
+        await _pump();
+        expect(bRequestsFor(invite, 'CANCEL'), hasLength(1));
+
+        respond(invite, 487, 'Request Terminated', 't1');
+        await _pump();
+        expect(aFinals().single.statusCode, 480);
+      },
+    );
+
+    test('cancelPending CANCELs the B-leg and the A-leg gets 487', () async {
+      await start((_) => to(peer1));
+      aT.receive(_aLegInvite(callId: 'pending-1'));
+      await _pump();
+      expect(b2bua!.pendingCallIds, ['pending-1']);
+
+      expect(await b2bua!.cancelPending('unknown'), isFalse);
+      expect(await b2bua!.cancelPending('pending-1'), isTrue);
+      await _pump();
+      final invite = bInvites().single;
+      expect(bRequestsFor(invite, 'CANCEL'), hasLength(1));
+
+      respond(invite, 487, 'Request Terminated', 't1');
+      await _pump();
+      expect(aFinals().single.statusCode, 487);
+      expect(b2bua!.pendingCallIds, isEmpty);
+    });
+
+    group('parallel fork', () {
+      test('first 2xx wins, the other target is CANCELled', () async {
+        await start((_) => B2buaFork(targets: [to(peer1), to(peer2)]));
+        aT.receive(_aLegInvite());
+        await _pump();
+        final inv1 = bInvites(peer1).single;
+        final inv2 = bInvites(peer2).single;
+        expect(inv1.callId, isNot(inv2.callId));
+
+        respond(inv1, 180, 'Ringing', 't1');
+        respond(inv2, 180, 'Ringing', 't2');
+        await _pump();
+        expect(aResponses((c) => c == 180), hasLength(1));
+
+        respond(inv2, 200, 'OK', 't2');
+        await _pump();
+        expect(aFinals().single.statusCode, 200);
+        expect(bRequestsFor(inv2, 'ACK'), hasLength(1));
+        expect(bRequestsFor(inv1, 'CANCEL'), hasLength(1));
+        expect(bRequestsFor(inv2, 'CANCEL'), isEmpty);
+      });
+
+      test(
+        'a late 2xx from a losing target is ACKed and released with BYE',
+        () async {
+          await start((_) => B2buaFork(targets: [to(peer1), to(peer2)]));
+          aT.receive(_aLegInvite());
+          await _pump();
+          final inv1 = bInvites(peer1).single;
+          final inv2 = bInvites(peer2).single;
+
+          respond(inv2, 200, 'OK', 't2');
+          await _pump();
+          respond(inv1, 200, 'OK', 't1');
+          await _pump();
+
+          expect(aFinals().single.statusCode, 200);
+          expect(bRequestsFor(inv1, 'ACK'), hasLength(1));
+          expect(bRequestsFor(inv1, 'BYE'), hasLength(1));
+          expect(bRequestsFor(inv2, 'BYE'), isEmpty);
+        },
+      );
+
+      test(
+        'when every target fails the A-leg gets the best response',
+        () async {
+          await start((_) => B2buaFork(targets: [to(peer1), to(peer2)]));
+          aT.receive(_aLegInvite());
+          await _pump();
+
+          respond(bInvites(peer1).single, 503, 'Service Unavailable', 't1');
+          respond(bInvites(peer2).single, 486, 'Busy Here', 't2');
+          await _pump();
+
+          expect(aFinals().single.statusCode, 486);
+        },
+      );
+
+      test('a 6xx ends the fork at once and CANCELs the rest', () async {
+        await start((_) => B2buaFork(targets: [to(peer1), to(peer2)]));
+        aT.receive(_aLegInvite());
+        await _pump();
+        final inv2 = bInvites(peer2).single;
+
+        respond(bInvites(peer1).single, 603, 'Decline', 't1');
+        await _pump();
+
+        expect(aFinals().single.statusCode, 603);
+        expect(bRequestsFor(inv2, 'CANCEL'), hasLength(1));
+      });
+
+      test('fork ring timeout CANCELs everyone and answers 480', () async {
+        await start(
+          (_) => B2buaFork(
+            targets: [to(peer1), to(peer2)],
+            ringTimeout: const Duration(seconds: 10),
+          ),
+        );
+        aT.receive(_aLegInvite());
+        await _pump();
+        final inv1 = bInvites(peer1).single;
+        final inv2 = bInvites(peer2).single;
+        respond(inv1, 180, 'Ringing', 't1');
+        respond(inv2, 180, 'Ringing', 't2');
+        await _pump();
+
+        sched.advance(const Duration(seconds: 10));
+        await _pump();
+        expect(bRequestsFor(inv1, 'CANCEL'), hasLength(1));
+        expect(bRequestsFor(inv2, 'CANCEL'), hasLength(1));
+
+        respond(inv1, 487, 'Request Terminated', 't1');
+        respond(inv2, 487, 'Request Terminated', 't2');
+        await _pump();
+        expect(aFinals().single.statusCode, 480);
+      });
+
+      test('A-leg CANCEL reaches every target', () async {
+        await start((_) => B2buaFork(targets: [to(peer1), to(peer2)]));
+        final aInvite = _aLegInvite();
+        aT.receive(aInvite);
+        await _pump();
+
+        aT.receive(
+          _aLegCancelFor(
+            _parser.parse(Uint8List.fromList(utf8.encode(aInvite)))
+                as SipRequest,
+          ),
+        );
+        await _pump();
+        final inv1 = bInvites(peer1).single;
+        final inv2 = bInvites(peer2).single;
+        expect(bRequestsFor(inv1, 'CANCEL'), hasLength(1));
+        expect(bRequestsFor(inv2, 'CANCEL'), hasLength(1));
+
+        respond(inv1, 487, 'Request Terminated', 't1');
+        respond(inv2, 487, 'Request Terminated', 't2');
+        await _pump();
+        expect(aResponses((c) => c == 487), hasLength(1));
+      });
+    });
+
+    group('sequential fork', () {
+      test('moves to the next target after a failure', () async {
+        await start(
+          (_) => B2buaFork(
+            targets: [to(peer1), to(peer2)],
+            mode: B2buaForkMode.sequential,
+          ),
+        );
+        aT.receive(_aLegInvite());
+        await _pump();
+        expect(bInvites(peer2), isEmpty);
+
+        respond(bInvites(peer1).single, 486, 'Busy Here', 't1');
+        await _pump();
+        final inv2 = bInvites(peer2).single;
+        respond(inv2, 200, 'OK', 't2');
+        await _pump();
+
+        expect(aFinals().single.statusCode, 200);
+      });
+
+      test('a per-target ring timeout skips to the next target', () async {
+        await start(
+          (_) => B2buaFork(
+            targets: [
+              to(peer1, ringTimeout: const Duration(seconds: 5)),
+              to(peer2),
+            ],
+            mode: B2buaForkMode.sequential,
+          ),
+        );
+        aT.receive(_aLegInvite());
+        await _pump();
+        final inv1 = bInvites(peer1).single;
+        respond(inv1, 180, 'Ringing', 't1');
+        await _pump();
+
+        sched.advance(const Duration(seconds: 5));
+        await _pump();
+        expect(bRequestsFor(inv1, 'CANCEL'), hasLength(1));
+        respond(inv1, 487, 'Request Terminated', 't1');
+        await _pump();
+
+        respond(bInvites(peer2).single, 486, 'Busy Here', 't2');
+        await _pump();
+        expect(aFinals().single.statusCode, 486);
+      });
+
+      test('a 6xx stops the hunt', () async {
+        await start(
+          (_) => B2buaFork(
+            targets: [to(peer1), to(peer2)],
+            mode: B2buaForkMode.sequential,
+          ),
+        );
+        aT.receive(_aLegInvite());
+        await _pump();
+
+        respond(bInvites(peer1).single, 600, 'Busy Everywhere', 't1');
+        await _pump();
+
+        expect(bInvites(peer2), isEmpty);
+        expect(aFinals().single.statusCode, 600);
+      });
     });
   });
 }
