@@ -1360,6 +1360,101 @@ void main() {
       expect(b2bua!.pendingCallIds, isEmpty);
     });
 
+    group('callEvents', () {
+      late List<B2buaCallEvent> events;
+
+      Future<void> startWithEvents(
+        B2buaRouteFn route, {
+        Duration? ringTimeout,
+      }) async {
+        await start(route, ringTimeout: ringTimeout);
+        events = [];
+        b2bua!.callEvents.listen(events.add);
+      }
+
+      Future<SipRequest> answeredCall() async {
+        await startWithEvents((_) => to(peer1));
+        aT.receive(_aLegInvite(callId: 'ev-1'));
+        await _pump();
+        final invite = bInvites().single;
+        respond(invite, 200, 'OK', 't1');
+        await _pump();
+        return invite;
+      }
+
+      test('answered, then hung up by the caller', () async {
+        await answeredCall();
+        final aLeg200 = aResponses((c) => c == 200).single;
+
+        aT.receive(_aLegByeFor200(aLeg200));
+        await _pump();
+
+        expect(events.map((e) => '$e'), [
+          'B2buaCallAnswered(ev-1)',
+          'B2buaCallEnded(ev-1, callerHangup)',
+        ]);
+      });
+
+      test('answered, then hung up by the callee', () async {
+        final invite = await answeredCall();
+
+        bT.receive(_bLegByeFromCallee(invite, calleeTag: 't1'));
+        await _pump();
+
+        expect(
+          (events.last as B2buaCallEnded).reason,
+          B2buaEndReason.calleeHangup,
+        );
+      });
+
+      test('a route rejection ends the call with its status', () async {
+        await startWithEvents((_) => const B2buaReject(407, 'Auth'));
+
+        aT.receive(_aLegInvite(callId: 'ev-2'));
+        await _pump();
+
+        expect(events.map((e) => '$e'), [
+          'B2buaCallEnded(ev-2, rejected, 407)',
+        ]);
+      });
+
+      test('a ring timeout ends the call as noAnswer', () async {
+        await startWithEvents(
+          (_) => to(peer1),
+          ringTimeout: const Duration(seconds: 5),
+        );
+        aT.receive(_aLegInvite(callId: 'ev-3'));
+        await _pump();
+        final invite = bInvites().single;
+        respond(invite, 180, 'Ringing', 't1');
+        await _pump();
+
+        sched.advance(const Duration(seconds: 5));
+        await _pump();
+        respond(invite, 487, 'Request Terminated', 't1');
+        await _pump();
+
+        expect(events.map((e) => '$e'), [
+          'B2buaCallEnded(ev-3, noAnswer, 480)',
+        ]);
+      });
+
+      test('cancelPending ends the call as cancelled', () async {
+        await startWithEvents((_) => to(peer1));
+        aT.receive(_aLegInvite(callId: 'ev-4'));
+        await _pump();
+
+        await b2bua!.cancelPending('ev-4');
+        await _pump();
+        respond(bInvites().single, 487, 'Request Terminated', 't1');
+        await _pump();
+
+        expect(events.map((e) => '$e'), [
+          'B2buaCallEnded(ev-4, cancelled, 487)',
+        ]);
+      });
+    });
+
     group('parallel fork', () {
       test('first 2xx wins, the other target is CANCELled', () async {
         await start((_) => B2buaFork(targets: [to(peer1), to(peer2)]));

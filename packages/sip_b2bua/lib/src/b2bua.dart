@@ -118,6 +118,54 @@ final class B2buaFork extends B2buaRouteResult {
 typedef B2buaRouteFn =
     FutureOr<B2buaRouteResult?> Function(InboundSipMessage inbound);
 
+/// See [B2bua.callEvents].
+sealed class B2buaCallEvent {
+  const B2buaCallEvent(this.aCallId);
+
+  /// Call-ID of the caller's (A-leg) INVITE.
+  final String aCallId;
+}
+
+/// A B-leg answered and the call is bridged.
+final class B2buaCallAnswered extends B2buaCallEvent {
+  const B2buaCallAnswered(super.aCallId);
+
+  @override
+  String toString() => 'B2buaCallAnswered($aCallId)';
+}
+
+enum B2buaEndReason {
+  /// The INVITE got a final non-2xx response: a [B2buaReject], no route,
+  /// or every B-leg failed. See [B2buaCallEnded.statusCode].
+  rejected,
+
+  /// The caller CANCELled, or [B2bua.cancelPending] was called.
+  cancelled,
+
+  /// A ring timeout expired.
+  noAnswer,
+
+  /// The answered call was hung up from the A side.
+  callerHangup,
+
+  /// The answered call was hung up from the B side.
+  calleeHangup,
+}
+
+final class B2buaCallEnded extends B2buaCallEvent {
+  const B2buaCallEnded(super.aCallId, {required this.reason, this.statusCode});
+
+  final B2buaEndReason reason;
+
+  /// Final status sent to the A-leg for calls that were never answered.
+  final int? statusCode;
+
+  @override
+  String toString() =>
+      'B2buaCallEnded($aCallId, ${reason.name}'
+      '${statusCode == null ? '' : ', $statusCode'})';
+}
+
 /// Which side of a B2BUA dialog a body belongs to.
 enum B2buaBodyPhase {
   /// Initial INVITE body being forwarded from leg-A to leg-B.
@@ -342,6 +390,21 @@ final class B2bua {
     await aUac.stop();
     await bUac.stop();
     await _demux?.stop();
+    await _callEvents.close();
+  }
+
+  final StreamController<B2buaCallEvent> _callEvents =
+      StreamController<B2buaCallEvent>.broadcast(sync: true);
+
+  /// Lifecycle of every A-leg INVITE: [B2buaCallAnswered] when a B-leg
+  /// answers, then [B2buaCallEnded] when either side hangs up. An INVITE
+  /// that is never answered (rejected by the route callback, failed,
+  /// cancelled or timed out) produces only [B2buaCallEnded]. Events are
+  /// delivered synchronously, keyed by the A-leg Call-ID.
+  Stream<B2buaCallEvent> get callEvents => _callEvents.stream;
+
+  void _emitCallEvent(B2buaCallEvent event) {
+    if (!_callEvents.isClosed) _callEvents.add(event);
   }
 
   Iterable<_Leg> _routeSharedTransport(InboundSipMessage inbound) {
@@ -397,12 +460,35 @@ final class B2bua {
     InboundSipMessage inbound,
     UasInviteContext ctx,
   ) async {
-    final inviteReq = inbound.message as SipRequest;
-    final aCallId = inviteReq.callId!;
+    final aCallId = (inbound.message as SipRequest).callId!;
     // Registered before routing so a CANCEL that races the route
     // lookup is not answered with 481.
     final pending = _PendingInvite();
     _pendingByACallId[aCallId] = pending;
+    final reply = await _routeAInvite(inbound, ctx, pending);
+    if (reply is UasStatusReply && reply.isFinal && !reply.isSuccess) {
+      _emitCallEvent(
+        B2buaCallEnded(
+          aCallId,
+          reason: pending.cancelled
+              ? B2buaEndReason.cancelled
+              : pending.timedOut
+              ? B2buaEndReason.noAnswer
+              : B2buaEndReason.rejected,
+          statusCode: reply.code,
+        ),
+      );
+    }
+    return reply;
+  }
+
+  Future<UasReply> _routeAInvite(
+    InboundSipMessage inbound,
+    UasInviteContext ctx,
+    _PendingInvite pending,
+  ) async {
+    final inviteReq = inbound.message as SipRequest;
+    final aCallId = inviteReq.callId!;
     ScheduledTask? noAnswerTimer;
     try {
       final B2buaRouteResult? decision;
@@ -647,6 +733,7 @@ final class B2bua {
       job.aCallId,
       B2buaBodyPhase.bAnswerToA,
     );
+    _emitCallEvent(B2buaCallAnswered(job.aCallId));
     return UasReply.ok(body: answerBody, contentType: ct);
   }
 
@@ -843,10 +930,18 @@ final class B2bua {
       return UasReply.status(481, 'Call/Transaction Does Not Exist');
     }
     // BYE terminates the bridge — pull both entries.
-    if (isAtoB) {
-      _takeBridgeByADialog(localDialog.id);
-    } else {
-      _takeBridgeByBDialog(localDialog.id);
+    final bridge = isAtoB
+        ? _takeBridgeByADialog(localDialog.id)
+        : _takeBridgeByBDialog(localDialog.id);
+    if (bridge != null) {
+      _emitCallEvent(
+        B2buaCallEnded(
+          bridge.aDialog.callId,
+          reason: isAtoB
+              ? B2buaEndReason.callerHangup
+              : B2buaEndReason.calleeHangup,
+        ),
+      );
     }
     try {
       final fin = await _sendInDialogNonInvite(
