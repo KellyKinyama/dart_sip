@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 import 'dart:typed_data';
@@ -9,6 +10,55 @@ import 'package:sip_core/sip_core.dart';
 import 'binding.dart';
 import 'location_service.dart';
 
+/// Everything a [RegistrationPolicy] needs to admit or refuse a
+/// REGISTER that adds or refreshes bindings.
+@immutable
+final class RegistrationAttempt {
+  const RegistrationAttempt({
+    required this.request,
+    required this.aor,
+    required this.toUri,
+    required this.authenticatedUser,
+    required this.newContacts,
+    required this.liveBindings,
+  });
+
+  final SipRequest request;
+
+  /// Canonical address-of-record (see [canonicalAor]).
+  final String aor;
+
+  /// The `To` URI the AOR was derived from.
+  final SipUri toUri;
+
+  /// Digest username that authenticated the request, or `null` when the
+  /// registrar has no authenticator.
+  final String? authenticatedUser;
+
+  /// Contacts (expires > 0) that are not currently bound to [aor].
+  final List<NameAddr> newContacts;
+
+  /// Bindings for [aor] that have not expired yet.
+  final List<Binding> liveBindings;
+}
+
+/// Final response a [RegistrationPolicy] sends instead of applying the
+/// REGISTER, e.g. 403 when a device limit is reached.
+@immutable
+final class RegistrationRejection {
+  const RegistrationRejection(this.statusCode, this.reasonPhrase)
+    : assert(statusCode >= 300 && statusCode < 700);
+
+  final int statusCode;
+  final String reasonPhrase;
+}
+
+/// Admission hook run after authentication and validation, before any
+/// binding changes. Return `null` to proceed. Not consulted for queries
+/// or for `*` de-registration.
+typedef RegistrationPolicy =
+    FutureOr<RegistrationRejection?> Function(RegistrationAttempt attempt);
+
 /// RFC 3261 §10.3 SIP Registrar.
 ///
 /// Accepts REGISTER requests and turns them into binding mutations
@@ -17,6 +67,11 @@ import 'location_service.dart';
 /// w.r.t. transactions — wrap with a server transaction (or stateless
 /// proxy) at the transport layer if 2xx retransmission absorption is
 /// needed.
+///
+/// With an [authenticator], the digest username must also own the AOR
+/// (RFC 3261 §10.3 step 5): by default it has to equal the `To` URI's
+/// user part, otherwise the REGISTER gets 403. Pass [authorizeAor] to
+/// map usernames to AORs differently.
 final class Registrar {
   Registrar({
     required this.locationService,
@@ -27,10 +82,13 @@ final class Registrar {
     DigestChallenger? authenticator,
     DateTime Function()? clock,
     String Function()? toTagGenerator,
+    bool Function(String username, SipUri toUri)? authorizeAor,
+    this.policy,
   }) : _servedDomains = {for (final d in servedDomains) d.toLowerCase()},
        _auth = authenticator,
        _clock = clock ?? DateTime.now,
-       _toTag = toTagGenerator ?? _defaultToTagGenerator;
+       _toTag = toTagGenerator ?? _defaultToTagGenerator,
+       _authorizeAor = authorizeAor ?? _usernameMatchesAorUser;
 
   final LocationService locationService;
   final Set<String> _servedDomains;
@@ -40,6 +98,13 @@ final class Registrar {
   final DigestChallenger? _auth;
   final DateTime Function() _clock;
   final String Function() _toTag;
+  final bool Function(String username, SipUri toUri) _authorizeAor;
+
+  /// Optional admission hook; see [RegistrationPolicy].
+  final RegistrationPolicy? policy;
+
+  static bool _usernameMatchesAorUser(String username, SipUri toUri) =>
+      toUri.user == username;
 
   /// Process a REGISTER request and return the response wire bytes.
   Future<Uint8List> handle(SipRequest req) async {
@@ -53,6 +118,7 @@ final class Registrar {
     }
 
     // Authentication (RFC 3261 §10.3 step 4, optional).
+    String? authenticatedUser;
     if (_auth != null) {
       final v = await _auth.verifyRequest(req);
       if (v.result != AuthResult.ok) {
@@ -63,11 +129,10 @@ final class Registrar {
           req,
           401,
           'Unauthorized',
-          extraHeaders: [
-            _HeaderLine('WWW-Authenticate', challenge.toString()),
-          ],
+          extraHeaders: [_HeaderLine('WWW-Authenticate', challenge.toString())],
         );
       }
+      authenticatedUser = v.username;
     }
 
     // To header gives the AOR.
@@ -81,6 +146,13 @@ final class Registrar {
     final domain = toAddr.uri.host.toLowerCase();
     if (!_servedDomains.contains(domain)) {
       return _buildResponse(req, 404, 'Not Found');
+    }
+
+    // §10.3 step 5: the authenticated user must be allowed to modify
+    // bindings for this AOR.
+    if (authenticatedUser != null &&
+        !_authorizeAor(authenticatedUser, toAddr.uri)) {
+      return _buildResponse(req, 403, 'Forbidden');
     }
 
     // Call-ID + CSeq required (§10.3 steps 6/7).
@@ -150,9 +222,7 @@ final class Registrar {
           req,
           423,
           'Interval Too Brief',
-          extraHeaders: [
-            _HeaderLine('Min-Expires', minExpires.toString()),
-          ],
+          extraHeaders: [_HeaderLine('Min-Expires', minExpires.toString())],
         );
       }
       desired.add(_DesiredBinding(contact: c, expires: expires));
@@ -166,14 +236,42 @@ final class Registrar {
     for (final d in desired) {
       final key = canonicalContactKey(d.contact.uri);
       final ex = byKey[key];
-      if (ex != null &&
-          ex.callId == callId &&
-          ex.cseq >= cseq.sequence) {
+      if (ex != null && ex.callId == callId && ex.cseq >= cseq.sequence) {
         return _buildResponse(req, 400, 'Bad Request');
       }
     }
 
     final now = _clock();
+    final admission = policy;
+    if (admission != null) {
+      final live = existing
+          .where((b) => b.expiresAt.isAfter(now))
+          .toList(growable: false);
+      final liveKeys = {for (final b in live) b.contactUriKey};
+      final rejection = await admission(
+        RegistrationAttempt(
+          request: req,
+          aor: aor,
+          toUri: toAddr.uri,
+          authenticatedUser: authenticatedUser,
+          newContacts: [
+            for (final d in desired)
+              if (d.expires > 0 &&
+                  !liveKeys.contains(canonicalContactKey(d.contact.uri)))
+                d.contact,
+          ],
+          liveBindings: live,
+        ),
+      );
+      if (rejection != null) {
+        return _buildResponse(
+          req,
+          rejection.statusCode,
+          rejection.reasonPhrase,
+        );
+      }
+    }
+
     for (final d in desired) {
       final key = canonicalContactKey(d.contact.uri);
       if (d.expires == 0) {
@@ -282,9 +380,8 @@ final class Registrar {
     final to = req.firstHeader('to');
     if (to != null) {
       final v = to.value();
-      final needsTag = toTag != null &&
-          status != 100 &&
-          !v.contains(RegExp(r';\s*tag\s*='));
+      final needsTag =
+          toTag != null && status != 100 && !v.contains(RegExp(r';\s*tag\s*='));
       sb
         ..write('To: ')
         ..write(v)
