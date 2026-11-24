@@ -730,6 +730,26 @@ These come first. Feature phases ride on them.
   multi-instance proxies share verification without sticky
   routing, an `authenticated-user` attribute on `MessageContext`
   so route scripts can branch on identity._
+- [x] **P42. B2BUA call control for PBX use (`sip_b2bua`,
+  `sip_transport`)** — what a PBX built on the B2BUA needs beyond
+  plain bridging. _Legs shipped:_ (1) `routeInvite` returns a sealed
+  `B2buaRouteResult`: `B2buaRoute` (one target, unchanged for
+  existing callers), `B2buaReject(status, reason, extraHeaders)` for
+  401/407 digest challenges and policy rejections, and `B2buaFork`
+  for several targets; (2) parallel forking (first 2xx wins, the
+  rest are CANCELled, a late 2xx is ACKed and released with BYE,
+  6xx ends the fork) and sequential forking (next target on
+  failure, 6xx stops the hunt), with the best final response
+  returned when nobody answers; (3) ring timeouts per B2BUA, per
+  route and per fork, which CANCEL pending B-legs and answer the
+  A-leg with `noAnswerStatus` (480 by default), plus
+  `cancelPending(aCallId)` / `pendingCallIds`; (4)
+  `SipTransportDemux` splits one transport into lane views, and the
+  B2BUA uses it when `aTransport` and `bTransport` are the same
+  instance, so both legs share one socket (NAT-friendly). 14 new
+  sip_b2bua tests + 5 demux tests. Open: per-target early-media
+  (183 + SDP) relay during forks, and forking-aware media anchoring
+  (one rtpengine branch per fork leg)._
 
 ---
 
