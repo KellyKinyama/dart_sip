@@ -151,6 +151,9 @@ enum B2buaEndReason {
 
   /// The answered call was hung up from the B side.
   calleeHangup,
+
+  /// The answered call was ended locally with [B2bua.hangup].
+  terminated,
 }
 
 final class B2buaCallEnded extends B2buaCallEvent {
@@ -449,6 +452,66 @@ final class B2bua {
     if (pending == null) return false;
     pending.cancelled = true;
     await pending.cancelAll(onError);
+    return true;
+  }
+
+  /// A-leg Call-IDs of answered (bridged) calls.
+  Iterable<String> get activeCallIds =>
+      _confirmedByADialogId.values.map((b) => b.aDialog.callId);
+
+  /// Ends the answered call with [aCallId]: sends BYE on both legs and
+  /// emits [B2buaCallEnded] with [B2buaEndReason.terminated]. Returns
+  /// `false` when no such call is bridged.
+  Future<bool> hangup(String aCallId) async {
+    final aId = _confirmedByADialogId.entries
+        .where((e) => e.value.aDialog.callId == aCallId)
+        .map((e) => e.key)
+        .firstOrNull;
+    final bridge = aId == null ? null : _takeBridgeByADialog(aId);
+    if (bridge == null) return false;
+    _emitCallEvent(B2buaCallEnded(aCallId, reason: B2buaEndReason.terminated));
+    Future<void> bye({
+      required SipTransport transport,
+      required TransactionManager manager,
+      required Dialog dialog,
+      required NameAddr localContact,
+      required Endpoint destination,
+      required DialogStore store,
+    }) async {
+      try {
+        await _sendInDialogNonInvite(
+          transport: transport,
+          manager: manager,
+          dialog: dialog,
+          localContact: localContact,
+          destination: destination,
+          method: 'BYE',
+        );
+      } catch (e, st) {
+        onError?.call(e, st);
+      }
+      dialog.terminate();
+      store.remove(dialog.id);
+    }
+
+    await Future.wait([
+      bye(
+        transport: aTransport,
+        manager: aUas.manager,
+        dialog: bridge.aDialog,
+        localContact: aLocalContact,
+        destination: bridge.aDestination,
+        store: _aDialogStore,
+      ),
+      bye(
+        transport: bTransport,
+        manager: bUac.manager,
+        dialog: bridge.bDialog,
+        localContact: bLocalContact,
+        destination: bridge.bDestination,
+        store: _bDialogStore,
+      ),
+    ]);
     return true;
   }
 

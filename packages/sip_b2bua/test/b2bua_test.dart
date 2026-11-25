@@ -596,6 +596,59 @@ void main() {
       );
     });
 
+    test('hangup sends BYE on both legs of an answered call', () async {
+      b2bua = B2bua(
+        aTransport: aT,
+        bTransport: bT,
+        aLocalContact: _aContact,
+        bLocalContact: _bContact,
+        routeInvite: (_) async => B2buaRoute(
+          destination: _bPeerEp,
+          requestUri: SipUri.parse('sip:bob@192.0.2.20:5060'),
+          to: NameAddr.parse('<sip:bob@192.0.2.20:5060>'),
+        ),
+      );
+      final events = <B2buaCallEvent>[];
+      b2bua.callEvents.listen(events.add);
+      await b2bua.start();
+
+      aT.receive(_aLegInvite());
+      await _pump();
+      final aCallId =
+          (_parser.parse(Uint8List.fromList(utf8.encode(_aLegInvite())))
+                  as SipRequest)
+              .callId!;
+      expect(await b2bua.hangup(aCallId), isFalse, reason: 'not answered');
+      final bInvite = _parser.parse(bT.sent.single.bytes) as SipRequest;
+      bT.receive(_build200ForBLegInvite(bInvite, toTag: 'bob-tag'));
+      await _pump();
+      expect(b2bua.activeCallIds, [aCallId]);
+      final aSentBefore = aT.sent.length;
+      final bSentBefore = bT.sent.length;
+
+      final done = b2bua.hangup(aCallId);
+      await _pump();
+      final byes = [
+        for (final (t, before) in [(aT, aSentBefore), (bT, bSentBefore)])
+          t.sent
+              .skip(before)
+              .map((m) => _parser.parse(m.bytes))
+              .whereType<SipRequest>()
+              .singleWhere((r) => r.method == 'BYE'),
+      ];
+      aT.receive(_build200ForBLegRequest(byes[0]));
+      bT.receive(_build200ForBLegRequest(byes[1]));
+
+      expect(await done, isTrue);
+      expect(byes[1].callId, bInvite.callId);
+      expect(b2bua.activeCallIds, isEmpty);
+      expect(
+        events.whereType<B2buaCallEnded>().single.reason,
+        B2buaEndReason.terminated,
+      );
+      expect(await b2bua.hangup(aCallId), isFalse, reason: 'already ended');
+    });
+
     test(
       'bridges A-leg CANCEL to B-leg before the INVITE is answered',
       () async {
