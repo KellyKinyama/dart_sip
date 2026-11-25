@@ -815,6 +815,71 @@ void main() {
       expect(utf8.decode(aReInvite200.bodyBytes()), heldAnswer);
     });
 
+    test(
+      'rewrites a re-INVITE answer with the phase of the leg that sent it',
+      () async {
+        final phases = <(B2buaBodyPhase, String)>[];
+        b2bua = B2bua(
+          aTransport: aT,
+          bTransport: bT,
+          aLocalContact: _aContact,
+          bLocalContact: _bContact,
+          routeInvite: (_) async => B2buaRoute(
+            destination: _bPeerEp,
+            requestUri: SipUri.parse('sip:bob@192.0.2.20:5060'),
+            to: NameAddr.parse('<sip:bob@192.0.2.20:5060>'),
+          ),
+          bodyRewriter: (body, ct, callId, phase) async {
+            phases.add((phase, utf8.decode(body).split('\r\n')[1]));
+            return body;
+          },
+        );
+        await b2bua.start();
+
+        aT.receive(_aLegInvite());
+        await _pump();
+        final bInvite = _parser.parse(bT.sent.single.bytes) as SipRequest;
+        bT.receive(_build200ForBLegInvite(bInvite, toTag: 'bob-tag'));
+        await _pump();
+        final aLeg200 = aT.sent
+            .map((m) => _parser.parse(m.bytes))
+            .whereType<SipResponse>()
+            .firstWhere((r) => r.statusCode == 200);
+        final bSentBefore = bT.sent.length;
+
+        aT.receive(
+          _aLegInDialogFor200(
+            'INVITE',
+            aLeg200,
+            branch: 'z9hG4bK-a-reinv-ph',
+            cseq: 2,
+            body: 'v=0\r\no=alice 3 3 IN IP4 192.0.2.10\r\n',
+            contentType: 'application/sdp',
+          ),
+        );
+        await _pump();
+        final bReInvite = bT.sent
+            .skip(bSentBefore)
+            .map((m) => _parser.parse(m.bytes))
+            .whereType<SipRequest>()
+            .firstWhere((r) => r.method == 'INVITE');
+        bT.receive(
+          _build200ForBLegInvite(
+            bReInvite,
+            toTag: 'bob-tag',
+            body: 'v=0\r\no=bob 4 4 IN IP4 192.0.2.20\r\n',
+            contentType: 'application/sdp',
+          ),
+        );
+        await _pump();
+
+        expect(phases, [
+          (B2buaBodyPhase.aReinviteToB, 'o=alice 3 3 IN IP4 192.0.2.10'),
+          (B2buaBodyPhase.bReinviteToA, 'o=bob 4 4 IN IP4 192.0.2.20'),
+        ]);
+      },
+    );
+
     test('bridges A-leg UPDATE to B-leg with body mirroring', () async {
       b2bua = B2bua(
         aTransport: aT,

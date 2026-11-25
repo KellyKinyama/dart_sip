@@ -175,12 +175,12 @@ enum B2buaBodyPhase {
   /// B-leg's 2xx INVITE response body, being returned to leg-A.
   bAnswerToA,
 
-  /// A-leg-initiated re-INVITE / UPDATE body (toward B), and the
-  /// answering body coming back from B.
+  /// An in-dialog body sent by leg-A toward leg-B: A's re-INVITE /
+  /// UPDATE offer, or A's 2xx answer to a re-INVITE / UPDATE from B.
   aReinviteToB,
 
-  /// B-leg-initiated re-INVITE / UPDATE body (toward A), and the
-  /// answering body coming back from A.
+  /// An in-dialog body sent by leg-B toward leg-A: B's re-INVITE /
+  /// UPDATE offer, or B's 2xx answer to a re-INVITE / UPDATE from A.
   bReinviteToA,
 }
 
@@ -961,6 +961,12 @@ final class B2bua {
     }
   }
 
+  /// Phases for an in-dialog offer from A (or B) and the peer's answer:
+  /// each phase names the leg that sent the body.
+  static (B2buaBodyPhase, B2buaBodyPhase) _inDialogPhases(bool isAtoB) => isAtoB
+      ? (B2buaBodyPhase.aReinviteToB, B2buaBodyPhase.bReinviteToA)
+      : (B2buaBodyPhase.bReinviteToA, B2buaBodyPhase.aReinviteToB);
+
   Future<UasReply> _bridgeUpdate(
     Dialog localDialog,
     SipRequest req, {
@@ -972,9 +978,7 @@ final class B2bua {
     }
     final body = req.bodyBytes();
     final contentType = req.firstHeader('content-type')?.value().trim();
-    final phase = isAtoB
-        ? B2buaBodyPhase.aReinviteToB
-        : B2buaBodyPhase.bReinviteToA;
+    final (phase, answerPhase) = _inDialogPhases(isAtoB);
     final aCallId = _aCallIdFor(localDialog, isAtoB: isAtoB);
     final rewrittenBody = await _maybeRewrite(
       body,
@@ -1001,7 +1005,7 @@ final class B2bua {
           fin.bodyBytes(),
           respCt,
           aCallId,
-          phase,
+          answerPhase,
         );
         return UasReply.ok(body: respBody, contentType: respCt);
       }
@@ -1023,9 +1027,7 @@ final class B2bua {
     }
     final body = req.bodyBytes();
     final contentType = req.firstHeader('content-type')?.value().trim();
-    final phase = isAtoB
-        ? B2buaBodyPhase.aReinviteToB
-        : B2buaBodyPhase.bReinviteToA;
+    final (phase, answerPhase) = _inDialogPhases(isAtoB);
     final aCallId = _aCallIdFor(localDialog, isAtoB: isAtoB);
     final rewrittenBody = await _maybeRewrite(
       body,
@@ -1063,7 +1065,7 @@ final class B2bua {
             fin.bodyBytes(),
             fin.firstHeader('content-type')?.value().trim(),
             aCallId,
-            phase,
+            answerPhase,
           ),
           contentType: fin.firstHeader('content-type')?.value().trim(),
         );

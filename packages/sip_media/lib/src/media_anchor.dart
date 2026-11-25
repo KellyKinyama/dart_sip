@@ -4,7 +4,8 @@ import 'dart:typed_data';
 import 'client.dart';
 import 'models.dart';
 
-/// Which side of a B2BUA dialog a body belongs to.
+/// Which side of a B2BUA dialog a body belongs to. Each phase names the
+/// leg that sent the body, so the engine always learns the right peer.
 enum BodyPhase {
   /// Inbound INVITE body from leg-A, being forwarded to leg-B.
   aOfferToB,
@@ -12,10 +13,12 @@ enum BodyPhase {
   /// 2xx answer body coming back from leg-B, going to leg-A.
   bAnswerToA,
 
-  /// In-dialog re-INVITE body from leg-A toward leg-B.
+  /// In-dialog body sent by leg-A toward leg-B: A's re-INVITE / UPDATE
+  /// offer, or A's answer to one from B. Anchored as an offer from A.
   aReinviteToB,
 
-  /// In-dialog re-INVITE body from leg-B toward leg-A.
+  /// In-dialog body sent by leg-B toward leg-A: B's re-INVITE / UPDATE
+  /// offer, or B's answer to one from A. Anchored as an answer from B.
   bReinviteToA,
 }
 
