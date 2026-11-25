@@ -148,18 +148,20 @@ final class B2buaHuntStage {
   /// [B2bua.ringTimeout].
   final Duration? ringTimeout;
 
-  /// Outcomes of the previous stage that lead to this one. Ignored for
-  /// the first stage.
+  /// Outcomes of the last stage rung that lead to this one; otherwise it
+  /// is skipped. Ignored for the first stage.
   final Set<B2buaHuntOutcome> when;
 }
 
 /// Dial [stages] one after another until one answers: call forwarding
 /// on busy or no answer, follow-me, ring-group overflow.
 ///
-/// A stage starts only if the previous stage's [B2buaHuntOutcome] is in
-/// its [B2buaHuntStage.when]. Otherwise, or after the last stage, the
-/// A-leg gets the last stage's result: [B2bua.noAnswerStatus] if it
-/// timed out, else its best failure. A 6xx ends the hunt.
+/// A stage rings only if the outcome of the last stage that rang is in
+/// its [B2buaHuntStage.when]; otherwise it is skipped. So
+/// `[devices, busyTarget when {busy}, noAnswerTarget when {noAnswer}]`
+/// sends each outcome to its own target. When no stage is left, the A-leg
+/// gets the last rung stage's result: [B2bua.noAnswerStatus] if it timed
+/// out, else its best failure. A 6xx ends the hunt.
 @immutable
 final class B2buaHunt extends B2buaRouteResult {
   B2buaHunt({required List<B2buaHuntStage> stages, this.ringTimeout})
@@ -772,7 +774,7 @@ final class B2bua {
             : failures.isNotEmpty && failures.every((f) => f.statusCode == 486)
             ? B2buaHuntOutcome.busy
             : B2buaHuntOutcome.failure;
-        if (!stage.when.contains(outcome)) break;
+        if (!stage.when.contains(outcome)) continue;
         failures = <SipResponse>[];
         job.expired.clear();
       }

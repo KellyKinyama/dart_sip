@@ -1406,6 +1406,11 @@ void main() {
       port: 5060,
       protocol: TransportProtocol.udp,
     );
+    final peer3 = Endpoint(
+      address: InternetAddress('192.0.2.23'),
+      port: 5060,
+      protocol: TransportProtocol.udp,
+    );
 
     B2buaRoute to(Endpoint ep, {Duration? ringTimeout}) => B2buaRoute(
       destination: ep,
@@ -1915,7 +1920,35 @@ void main() {
         expect(aFinals().single.statusCode, 200);
       });
 
-      test('stops when the outcome does not lead to the next stage', () async {
+      test('skips a stage the outcome does not lead to', () async {
+        await start(
+          (_) => B2buaHunt(
+            stages: [
+              B2buaHuntStage(targets: [to(peer1)]),
+              B2buaHuntStage(
+                targets: [to(peer2)],
+                when: {B2buaHuntOutcome.noAnswer},
+              ),
+              B2buaHuntStage(
+                targets: [to(peer3)],
+                when: {B2buaHuntOutcome.busy},
+              ),
+            ],
+          ),
+        );
+        aT.receive(_aLegInvite());
+        await _pump();
+
+        respond(bInvites(peer1).single, 486, 'Busy Here', 't1');
+        await _pump();
+
+        expect(bInvites(peer2), isEmpty);
+        respond(bInvites(peer3).single, 200, 'OK', 't3');
+        await _pump();
+        expect(aFinals().single.statusCode, 200);
+      });
+
+      test('ends with the last stage rung when the rest are skipped', () async {
         await start((_) => hunt({B2buaHuntOutcome.noAnswer}));
         aT.receive(_aLegInvite());
         await _pump();
