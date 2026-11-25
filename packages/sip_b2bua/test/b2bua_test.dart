@@ -1360,6 +1360,34 @@ void main() {
       expect(b2bua!.pendingCallIds, isEmpty);
     });
 
+    test(
+      'a CANCEL that wrongly carries a To-tag still cancels the call',
+      () async {
+        await start((_) => to(peer1));
+        final aInvite = _aLegInvite(callId: 'tagged-cancel');
+        aT.receive(aInvite);
+        await _pump();
+        final invite = bInvites().single;
+        respond(invite, 180, 'Ringing', 't1');
+        await _pump();
+
+        final aRequest =
+            _parser.parse(Uint8List.fromList(utf8.encode(aInvite)))
+                as SipRequest;
+        final aTag = aResponses((c) => c == 180).single.parseTo().tag;
+        aT.receive(
+          _aLegCancelFor(aRequest).replaceFirst(
+            'To: "Bob" <sip:bob@b2bua.test>',
+            'To: "Bob" <sip:bob@b2bua.test>;tag=$aTag',
+          ),
+        );
+        await _pump();
+
+        expect(bRequestsFor(invite, 'CANCEL'), hasLength(1));
+        expect(aResponses((c) => c == 481), isEmpty);
+      },
+    );
+
     group('callEvents', () {
       late List<B2buaCallEvent> events;
 

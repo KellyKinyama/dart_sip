@@ -170,9 +170,15 @@ final class TransactionalUasRunner {
       return;
     }
 
+    // CANCEL is matched to its INVITE by transaction, never by dialog
+    // (RFC 3261 §9.2), even when a client wrongly copies a provisional's
+    // To-tag into it.
     final toTag = to.tag;
     final fromTag = from.tag;
-    if (toTag != null && toTag.isNotEmpty && fromTag != null) {
+    if (req.method != 'CANCEL' &&
+        toTag != null &&
+        toTag.isNotEmpty &&
+        fromTag != null) {
       final id = DialogId(callId: callId, localTag: toTag, remoteTag: fromTag);
       // PRACK on an early dialog (RFC 3262): the dialog is not yet
       // in dialogStore but is tracked in _reliableByDialog. Look
