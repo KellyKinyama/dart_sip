@@ -6,6 +6,7 @@ library;
 export 'src/demux.dart';
 export 'src/endpoint.dart';
 export 'src/inbound.dart';
+export 'src/multi_transport.dart';
 export 'src/stream_framer.dart';
 export 'src/stream_transport_base.dart';
 export 'src/tcp_transport.dart';
