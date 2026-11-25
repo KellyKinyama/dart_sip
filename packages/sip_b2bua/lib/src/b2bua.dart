@@ -114,6 +114,67 @@ final class B2buaFork extends B2buaRouteResult {
   final Duration? ringTimeout;
 }
 
+/// How a [B2buaHunt] stage ended without an answer.
+enum B2buaHuntOutcome {
+  /// The stage's targets said busy (486). A 6xx ends the whole hunt.
+  busy,
+
+  /// The stage's ring time ran out.
+  noAnswer,
+
+  /// Anything else: 480, 404, 5xx, unreachable devices.
+  failure,
+}
+
+/// One stage of a [B2buaHunt]: a set of targets rung like a [B2buaFork].
+@immutable
+final class B2buaHuntStage {
+  B2buaHuntStage({
+    required List<B2buaRoute> targets,
+    this.mode = B2buaForkMode.parallel,
+    this.ringTimeout,
+    Set<B2buaHuntOutcome> when = const {...B2buaHuntOutcome.values},
+  }) : targets = List<B2buaRoute>.unmodifiable(targets),
+       when = Set.unmodifiable(when) {
+    if (this.targets.isEmpty) {
+      throw ArgumentError.value(targets, 'targets', 'must not be empty');
+    }
+  }
+
+  final List<B2buaRoute> targets;
+  final B2buaForkMode mode;
+
+  /// How long this stage rings before the hunt moves on. Falls back to
+  /// [B2bua.ringTimeout].
+  final Duration? ringTimeout;
+
+  /// Outcomes of the previous stage that lead to this one. Ignored for
+  /// the first stage.
+  final Set<B2buaHuntOutcome> when;
+}
+
+/// Dial [stages] one after another until one answers: call forwarding
+/// on busy or no answer, follow-me, ring-group overflow.
+///
+/// A stage starts only if the previous stage's [B2buaHuntOutcome] is in
+/// its [B2buaHuntStage.when]. Otherwise, or after the last stage, the
+/// A-leg gets the last stage's result: [B2bua.noAnswerStatus] if it
+/// timed out, else its best failure. A 6xx ends the hunt.
+@immutable
+final class B2buaHunt extends B2buaRouteResult {
+  B2buaHunt({required List<B2buaHuntStage> stages, this.ringTimeout})
+    : stages = List<B2buaHuntStage>.unmodifiable(stages) {
+    if (this.stages.isEmpty) {
+      throw ArgumentError.value(stages, 'stages', 'must not be empty');
+    }
+  }
+
+  final List<B2buaHuntStage> stages;
+
+  /// Optional limit on the whole hunt.
+  final Duration? ringTimeout;
+}
+
 /// Route resolver: maps an inbound A-leg INVITE to what the B2BUA
 /// should do with it.
 typedef B2buaRouteFn =
@@ -129,7 +190,10 @@ sealed class B2buaCallEvent {
 
 /// A B-leg answered and the call is bridged.
 final class B2buaCallAnswered extends B2buaCallEvent {
-  const B2buaCallAnswered(super.aCallId);
+  const B2buaCallAnswered(super.aCallId, {this.target});
+
+  /// The target that answered (one of a fork's or hunt's targets).
+  final B2buaRoute? target;
 
   @override
   String toString() => 'B2buaCallAnswered($aCallId)';
@@ -563,8 +627,7 @@ final class B2bua {
         return UasReply.status(487, 'Request Terminated');
       }
 
-      final List<B2buaRoute> targets;
-      final B2buaForkMode mode;
+      final List<B2buaHuntStage> stages;
       final Duration? overallTimeout;
       final bool isFork;
       switch (decision) {
@@ -581,14 +644,20 @@ final class B2bua {
             extraHeaders: extraHeaders,
           );
         case B2buaRoute():
-          targets = [decision];
-          mode = B2buaForkMode.sequential;
+          stages = [
+            B2buaHuntStage(targets: [decision], mode: B2buaForkMode.sequential),
+          ];
           overallTimeout = decision.ringTimeout ?? ringTimeout;
           isFork = false;
         case B2buaFork():
-          targets = decision.targets;
-          mode = decision.mode;
+          stages = [
+            B2buaHuntStage(targets: decision.targets, mode: decision.mode),
+          ];
           overallTimeout = decision.ringTimeout ?? ringTimeout;
+          isFork = true;
+        case B2buaHunt():
+          stages = decision.stages;
+          overallTimeout = decision.ringTimeout;
           isFork = true;
       }
 
@@ -621,10 +690,7 @@ final class B2bua {
         });
       }
 
-      return switch (mode) {
-        B2buaForkMode.parallel => await _ringParallel(job, targets),
-        B2buaForkMode.sequential => await _ringSequential(job, targets),
-      };
+      return await _hunt(job, stages, staged: decision is B2buaHunt);
     } finally {
       noAnswerTimer?.cancel();
       _pendingByACallId.remove(aCallId);
@@ -651,6 +717,8 @@ final class B2bua {
       return null;
     }
     job.pending.handles.add(handle);
+    job.stageHandles.add(handle);
+    job.targetOf[handle] = target;
 
     handle.responses.listen((rsp) {
       final code = rsp.statusCode;
@@ -685,16 +753,77 @@ final class B2bua {
     return handle;
   }
 
-  Future<UasReply> _ringSequential(
+  /// Rings [stages] in turn (a route or fork is a single stage). Stage
+  /// ring times apply only to real hunts ([staged]).
+  Future<UasReply> _hunt(
     _InviteJob job,
-    List<B2buaRoute> targets,
-  ) async {
+    List<B2buaHuntStage> stages, {
+    required bool staged,
+  }) async {
+    var failures = <SipResponse>[];
+    for (var i = 0; i < stages.length; i++) {
+      final stage = stages[i];
+      if (i > 0) {
+        if (job.pending.stopped || failures.any((f) => f.statusCode >= 600)) {
+          break;
+        }
+        final outcome = failures.isEmpty && job.expired.isNotEmpty
+            ? B2buaHuntOutcome.noAnswer
+            : failures.isNotEmpty && failures.every((f) => f.statusCode == 486)
+            ? B2buaHuntOutcome.busy
+            : B2buaHuntOutcome.failure;
+        if (!stage.when.contains(outcome)) break;
+        failures = <SipResponse>[];
+        job.expired.clear();
+      }
+
+      job.stageHandles = <UacInviteHandle>{};
+      final stageHandles = job.stageHandles;
+      var stageTimedOut = false;
+      final stageTimeout = staged ? stage.ringTimeout ?? ringTimeout : null;
+      final timer = stageTimeout == null
+          ? null
+          : _scheduler.schedule(stageTimeout, () {
+              stageTimedOut = true;
+              for (final h in stageHandles.toList()) {
+                job.expired.add(h);
+                unawaited(_cancelLeg(h));
+              }
+            });
+      final _StageResult result;
+      try {
+        result = switch (stage.mode) {
+          B2buaForkMode.parallel => await _ringParallel(job, stage.targets),
+          B2buaForkMode.sequential => await _ringSequential(
+            job,
+            stage.targets,
+            stop: () => stageTimedOut,
+          ),
+        };
+      } finally {
+        timer?.cancel();
+      }
+      final reply = result.reply;
+      if (reply != null) return reply;
+      failures = result.failures;
+    }
+    return _failureReply(job, failures);
+  }
+
+  Future<_StageResult> _ringSequential(
+    _InviteJob job,
+    List<B2buaRoute> targets, {
+    required bool Function() stop,
+  }) async {
     final failures = <SipResponse>[];
     for (final target in targets) {
-      if (job.pending.stopped) break;
+      if (job.pending.stopped || stop()) break;
       final handle = await _startLeg(job, target);
       if (handle == null) continue;
-      if (job.pending.stopped) await _cancelLeg(handle);
+      if (job.pending.stopped || stop()) {
+        job.expired.add(handle);
+        await _cancelLeg(handle);
+      }
       final SipResponse fin;
       try {
         fin = await handle.finalResponse;
@@ -703,14 +832,16 @@ final class B2bua {
         continue;
       }
       final code = fin.statusCode;
-      if (code >= 200 && code < 300) return _answer(job, handle, fin);
+      if (code >= 200 && code < 300) {
+        return _StageResult.answered(await _answer(job, handle, fin));
+      }
       if (!job.expired.contains(handle)) failures.add(fin);
       if (code >= 600) break;
     }
-    return _failureReply(job, failures);
+    return _StageResult.failed(failures);
   }
 
-  Future<UasReply> _ringParallel(
+  Future<_StageResult> _ringParallel(
     _InviteJob job,
     List<B2buaRoute> targets,
   ) async {
@@ -719,11 +850,9 @@ final class B2bua {
       final handle = await _startLeg(job, target);
       if (handle != null) handles.add(handle);
     }
-    if (handles.isEmpty) {
-      return UasReply.status(500, 'Server Internal Error');
-    }
+    if (handles.isEmpty) return _StageResult.failed(const []);
 
-    final done = Completer<UasReply>();
+    final done = Completer<_StageResult>();
     final failures = <SipResponse>[];
     var outstanding = handles.length;
     var answered = false;
@@ -737,20 +866,22 @@ final class B2bua {
         }
         answered = true;
         unawaited(job.pending.cancelAll(onError));
-        done.complete(await _answer(job, handle, fin));
+        done.complete(_StageResult.answered(await _answer(job, handle, fin)));
         return;
       }
       if (!job.expired.contains(handle)) failures.add(fin);
       if (code >= 600 && !answered && !done.isCompleted) {
         unawaited(job.pending.cancelAll(onError));
-        done.complete(UasReply.status(code, fin.reasonPhrase));
+        done.complete(
+          _StageResult.answered(UasReply.status(code, fin.reasonPhrase)),
+        );
       }
     }
 
     void settle() {
       outstanding--;
       if (outstanding == 0 && !answered && !done.isCompleted) {
-        done.complete(_failureReply(job, failures));
+        done.complete(_StageResult.failed(failures));
       }
     }
 
@@ -794,7 +925,9 @@ final class B2bua {
       job.aCallId,
       B2buaBodyPhase.bAnswerToA,
     );
-    _emitCallEvent(B2buaCallAnswered(job.aCallId));
+    _emitCallEvent(
+      B2buaCallAnswered(job.aCallId, target: job.targetOf[handle]),
+    );
     return UasReply.ok(body: answerBody, contentType: ct);
   }
 
@@ -1480,9 +1613,26 @@ final class _InviteJob {
   /// Provisional codes already relayed to the A-leg (forks only).
   final Set<int> mirroredProvisionals = <int>{};
 
-  /// Targets cancelled by their own ring timeout. Their 487 is not a
-  /// real failure, so it never becomes the A-leg's final response.
+  /// Targets cancelled by their own or their stage's ring timeout. Their
+  /// 487 is not a real failure, so it never becomes the A-leg's final
+  /// response.
   final Set<UacInviteHandle> expired = <UacInviteHandle>{};
+
+  /// Legs started by the current hunt stage.
+  Set<UacInviteHandle> stageHandles = <UacInviteHandle>{};
+
+  /// Which route each leg dials, for [B2buaCallAnswered.target].
+  final Map<UacInviteHandle, B2buaRoute> targetOf = {};
+}
+
+/// A stage either produced the A-leg's final reply (an answer, or a 6xx
+/// that ends the hunt) or failed with these responses.
+final class _StageResult {
+  _StageResult.answered(UasReply this.reply) : failures = const [];
+  _StageResult.failed(this.failures) : reply = null;
+
+  final UasReply? reply;
+  final List<SipResponse> failures;
 }
 
 enum _Leg { a, b }

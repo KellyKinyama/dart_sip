@@ -1850,6 +1850,118 @@ void main() {
         expect(aFinals().single.statusCode, 600);
       });
     });
+
+    group('hunt', () {
+      B2buaHunt hunt(
+        Set<B2buaHuntOutcome> when, {
+        Duration first = const Duration(seconds: 5),
+      }) => B2buaHunt(
+        stages: [
+          B2buaHuntStage(targets: [to(peer1)], ringTimeout: first),
+          B2buaHuntStage(targets: [to(peer2)], when: when),
+        ],
+      );
+
+      test('moves on when the first stage is not answered in time', () async {
+        final events = <B2buaCallEvent>[];
+        final second = to(peer2);
+        await start(
+          (_) => B2buaHunt(
+            stages: [
+              B2buaHuntStage(
+                targets: [to(peer1)],
+                ringTimeout: const Duration(seconds: 5),
+              ),
+              B2buaHuntStage(
+                targets: [second],
+                when: {B2buaHuntOutcome.noAnswer},
+              ),
+            ],
+          ),
+        );
+        b2bua!.callEvents.listen(events.add);
+        aT.receive(_aLegInvite());
+        await _pump();
+        final inv1 = bInvites(peer1).single;
+        respond(inv1, 180, 'Ringing', 't1');
+        await _pump();
+        expect(bInvites(peer2), isEmpty);
+
+        sched.advance(const Duration(seconds: 5));
+        await _pump();
+        expect(bRequestsFor(inv1, 'CANCEL'), hasLength(1));
+        respond(inv1, 487, 'Request Terminated', 't1');
+        await _pump();
+        respond(bInvites(peer2).single, 200, 'OK', 't2');
+        await _pump();
+
+        expect(aFinals().single.statusCode, 200);
+        expect(
+          (events.whereType<B2buaCallAnswered>().single).target,
+          same(second),
+        );
+      });
+
+      test('moves on when the first stage is busy', () async {
+        await start((_) => hunt({B2buaHuntOutcome.busy}));
+        aT.receive(_aLegInvite());
+        await _pump();
+
+        respond(bInvites(peer1).single, 486, 'Busy Here', 't1');
+        await _pump();
+        respond(bInvites(peer2).single, 200, 'OK', 't2');
+        await _pump();
+
+        expect(aFinals().single.statusCode, 200);
+      });
+
+      test('stops when the outcome does not lead to the next stage', () async {
+        await start((_) => hunt({B2buaHuntOutcome.noAnswer}));
+        aT.receive(_aLegInvite());
+        await _pump();
+
+        respond(bInvites(peer1).single, 486, 'Busy Here', 't1');
+        await _pump();
+
+        expect(bInvites(peer2), isEmpty);
+        expect(aFinals().single.statusCode, 486);
+      });
+
+      test('a last stage that times out answers with noAnswerStatus', () async {
+        await start(
+          (_) => B2buaHunt(
+            stages: [
+              B2buaHuntStage(
+                targets: [to(peer1)],
+                ringTimeout: const Duration(seconds: 5),
+              ),
+            ],
+          ),
+        );
+        aT.receive(_aLegInvite());
+        await _pump();
+        final inv1 = bInvites(peer1).single;
+
+        sched.advance(const Duration(seconds: 5));
+        await _pump();
+        respond(inv1, 487, 'Request Terminated', 't1');
+        await _pump();
+
+        expect(aFinals().single.statusCode, 480);
+      });
+
+      test('a 6xx ends the hunt', () async {
+        await start((_) => hunt({...B2buaHuntOutcome.values}));
+        aT.receive(_aLegInvite());
+        await _pump();
+
+        respond(bInvites(peer1).single, 603, 'Decline', 't1');
+        await _pump();
+
+        expect(bInvites(peer2), isEmpty);
+        expect(aFinals().single.statusCode, 603);
+      });
+    });
   });
 
   group('B2bua on one shared transport', () {
