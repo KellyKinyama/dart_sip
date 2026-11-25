@@ -889,6 +889,68 @@ void main() {
       expect(utf8.decode(aUpdate200.bodyBytes()), answer);
     });
 
+    test('gives every bridged in-dialog request its own branch', () async {
+      b2bua = B2bua(
+        aTransport: aT,
+        bTransport: bT,
+        aLocalContact: _aContact,
+        bLocalContact: _bContact,
+        routeInvite: (_) async => B2buaRoute(
+          destination: _bPeerEp,
+          requestUri: SipUri.parse('sip:bob@192.0.2.20:5060'),
+          to: NameAddr.parse('<sip:bob@192.0.2.20:5060>'),
+        ),
+      );
+      await b2bua.start();
+
+      aT.receive(_aLegInvite());
+      await _pump();
+      final bInvite = _parser.parse(bT.sent.single.bytes) as SipRequest;
+      bT.receive(_build200ForBLegInvite(bInvite, toTag: 'bob-tag'));
+      await _pump();
+      final aLeg200 = aT.sent
+          .map((m) => _parser.parse(m.bytes))
+          .whereType<SipResponse>()
+          .firstWhere((r) => r.statusCode == 200);
+
+      final branches = <String>[];
+      for (final cseq in [2, 3]) {
+        final bSentBefore = bT.sent.length;
+        aT.receive(
+          _aLegInDialogFor200(
+            'UPDATE',
+            aLeg200,
+            branch: 'z9hG4bK-a-upd-$cseq',
+            cseq: cseq,
+          ),
+        );
+        await _pump();
+        final bUpdate = bT.sent
+            .skip(bSentBefore)
+            .map((m) => _parser.parse(m.bytes))
+            .whereType<SipRequest>()
+            .firstWhere((r) => r.method == 'UPDATE');
+        branches.add(bUpdate.parseVias().first.branch!);
+        final viaLines = StringBuffer();
+        for (final h in bUpdate.headersOf('via')) {
+          viaLines.write('Via: ${h.value()}\r\n');
+        }
+        bT.receive(
+          'SIP/2.0 200 OK\r\n'
+          '$viaLines'
+          'From: ${bUpdate.firstHeader('from')!.value()}\r\n'
+          'To: ${bUpdate.firstHeader('to')!.value()};tag=bob-tag\r\n'
+          'Call-ID: ${bUpdate.callId}\r\n'
+          'CSeq: ${bUpdate.firstHeader('cseq')!.value()}\r\n'
+          'Content-Length: 0\r\n\r\n',
+        );
+        await _pump();
+      }
+
+      expect(branches.toSet(), hasLength(2), reason: '$branches');
+      expect(branches, everyElement(startsWith('z9hG4bK')));
+    });
+
     test('refreshes peer remote target from re-INVITE 2xx Contact', () async {
       b2bua = B2bua(
         aTransport: aT,

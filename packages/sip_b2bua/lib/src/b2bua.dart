@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:meta/meta.dart';
@@ -245,7 +246,6 @@ final class B2bua {
     DialogStore? bDialogStore,
     Scheduler scheduler = const SystemScheduler(),
     SipTimers timers = const SipTimers(),
-    Clock clock = const SystemClock(),
     this.b2buaFrom,
     this.onError,
     this.bodyRewriter,
@@ -255,8 +255,7 @@ final class B2bua {
   }) : _aDialogStore = aDialogStore ?? InMemoryDialogStore(),
        _bDialogStore = bDialogStore ?? InMemoryDialogStore(),
        _scheduler = scheduler,
-       _timers = timers,
-       _clock = clock {
+       _timers = timers {
     final SipTransport aIngress;
     final SipTransport bIngress;
     if (identical(aTransport, bTransport)) {
@@ -337,7 +336,6 @@ final class B2bua {
   final DialogStore _bDialogStore;
   final Scheduler _scheduler;
   final SipTimers _timers;
-  final Clock _clock;
 
   late final TransactionalUasRunner aUas;
   late final TransactionalUasRunner bUas;
@@ -1198,7 +1196,7 @@ final class B2bua {
       host: sentBy.address.address,
       port: sentBy.port,
       params: SipParams.fromEntries(<MapEntry<String, String?>>[
-        MapEntry('branch', '$_magicCookie${_freshToken(7, _clock)}'),
+        MapEntry('branch', '$_magicCookie${_freshBranchToken()}'),
       ]),
     );
   }
@@ -1323,24 +1321,15 @@ final class B2bua {
     await transport.send(bytes, destination);
   }
 
-  static int _tokenCounter = 0;
-  static String _freshToken(int len, Clock clock) {
-    final n = ++_tokenCounter;
-    final ts = clock.now().microsecondsSinceEpoch;
-    final raw = '$ts-$n'.codeUnits;
-    final sb = StringBuffer();
-    for (var i = 0; i < raw.length && sb.length < len; i++) {
-      final c = raw[i];
-      if ((c >= 0x30 && c <= 0x39) ||
-          (c >= 0x41 && c <= 0x5A) ||
-          (c >= 0x61 && c <= 0x7A)) {
-        sb.writeCharCode(c);
-      }
-    }
-    while (sb.length < len) {
-      sb.write('x');
-    }
-    return sb.toString();
+  static final Random _random = Random.secure();
+
+  /// RFC 3261 §8.1.1.7: branches must be unique across space and time.
+  static String _freshBranchToken() {
+    const alphabet = '0123456789abcdefghijklmnopqrstuvwxyz';
+    return String.fromCharCodes([
+      for (var i = 0; i < 16; i++)
+        alphabet.codeUnitAt(_random.nextInt(alphabet.length)),
+    ]);
   }
 
   static final NameAddr _defaultFrom = NameAddr.parse('<sip:b2bua@localhost>');
