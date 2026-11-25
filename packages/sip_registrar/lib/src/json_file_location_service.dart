@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:sip_core/sip_core.dart';
+import 'package:sip_transport/sip_transport.dart';
 
 import 'binding.dart';
 import 'location_service.dart';
@@ -146,10 +147,17 @@ final class JsonFileLocationService implements LocationService {
         'cseq': b.cseq,
         'expiresAt': b.expiresAt.toUtc().toIso8601String(),
         if (b.q != null) 'q': b.q,
+        if (b.source case final s?)
+          'source': <String, dynamic>{
+            'protocol': s.protocol.name,
+            'address': s.address.address,
+            'port': s.port,
+          },
       };
 
   static Binding _bindingFromJson(Map<String, dynamic> j) {
     final qRaw = j['q'];
+    final src = j['source'] as Map<String, dynamic>?;
     return Binding(
       aor: j['aor']! as String,
       contactUriKey: j['contactUriKey']! as String,
@@ -158,6 +166,14 @@ final class JsonFileLocationService implements LocationService {
       cseq: (j['cseq']! as num).toInt(),
       expiresAt: DateTime.parse(j['expiresAt']! as String),
       q: qRaw == null ? null : (qRaw as num).toDouble(),
+      source: src == null
+          ? null
+          : Endpoint(
+              address: InternetAddress(src['address']! as String),
+              port: (src['port']! as num).toInt(),
+              protocol:
+                  TransportProtocol.values.byName(src['protocol']! as String),
+            ),
     );
   }
 }

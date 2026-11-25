@@ -6,6 +6,7 @@ import 'dart:typed_data';
 import 'package:meta/meta.dart';
 import 'package:sip_auth/sip_auth.dart';
 import 'package:sip_core/sip_core.dart';
+import 'package:sip_transport/sip_transport.dart';
 
 import 'binding.dart';
 import 'location_service.dart';
@@ -107,7 +108,10 @@ final class Registrar {
       toUri.user == username;
 
   /// Process a REGISTER request and return the response wire bytes.
-  Future<Uint8List> handle(SipRequest req) async {
+  ///
+  /// [source] is the flow the request arrived on; it is stored in each
+  /// new or refreshed [Binding.source].
+  Future<Uint8List> handle(SipRequest req, {Endpoint? source}) async {
     if (req.method != 'REGISTER') {
       return _buildResponse(
         req,
@@ -287,6 +291,7 @@ final class Registrar {
         cseq: cseq.sequence,
         expiresAt: now.add(Duration(seconds: d.expires)),
         q: d.contact.q,
+        source: source,
       );
       await locationService.upsert(binding);
       byKey[key] = binding;

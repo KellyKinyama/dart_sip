@@ -56,7 +56,7 @@ final class RegistrarRunner {
         await _onNonRegister(inbound);
         return;
       }
-      final bytes = await registrar.handle(msg);
+      final bytes = await registrar.handle(msg, source: inbound.source);
       await transport.send(bytes, inbound.source);
     } catch (e, st) {
       _onError?.call(e, st);

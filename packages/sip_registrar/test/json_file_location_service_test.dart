@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:sip_core/sip_core.dart';
 import 'package:sip_registrar/sip_registrar.dart';
+import 'package:sip_transport/sip_transport.dart';
 import 'package:test/test.dart';
 
 Binding _binding({
@@ -42,6 +43,28 @@ void main() {
       final svc = await JsonFileLocationService.open(store);
       expect(svc.totalBindings, 0);
       expect(await svc.get('sip:alice@example.com'), isEmpty);
+    });
+
+    test('the binding source flow persists across re-open', () async {
+      final svc = await JsonFileLocationService.open(store);
+      final source = Endpoint(
+        address: InternetAddress('192.0.2.10'),
+        port: 49152,
+        protocol: TransportProtocol.wss,
+      );
+      await svc.upsert(
+        _binding(
+          aor: 'sip:alice@example.com',
+          contactUri: 'sip:alice@abc.invalid;transport=ws',
+          callId: 'cid-src',
+          cseq: 1,
+          expiresAt: DateTime.utc(2026, 5, 28, 13),
+        ).copyWith(source: source),
+      );
+
+      final reopened = await JsonFileLocationService.open(store);
+      final b = (await reopened.get('sip:alice@example.com')).single;
+      expect(b.source, source);
     });
 
     test('upsert persists across re-open', () async {

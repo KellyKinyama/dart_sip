@@ -52,6 +52,8 @@ void main() {
               as SipResponse;
       expect(resp.statusCode, 200);
       expect(loc.totalBindings, 1);
+      final binding = (await loc.get('sip:alice@sip.example.com')).single;
+      expect(binding.source, uacEp, reason: 'the REGISTER flow is kept');
     });
 
     test(

@@ -1,5 +1,6 @@
 import 'package:meta/meta.dart';
 import 'package:sip_core/sip_core.dart';
+import 'package:sip_transport/sip_transport.dart';
 
 /// One row in the location service: a single Contact registered under
 /// an Address-Of-Record (AOR).
@@ -19,6 +20,7 @@ final class Binding {
     required this.cseq,
     required this.expiresAt,
     this.q,
+    this.source,
   });
 
   /// Canonical AOR string, e.g. `sip:alice@example.com`.
@@ -40,6 +42,13 @@ final class Binding {
   /// `q` parameter value (preference) or `null`.
   final double? q;
 
+  /// Where the REGISTER came from: transport, source address and port.
+  /// Reaching the device through this flow (rather than the Contact URI)
+  /// works behind NAT and is the only way to reach WebSocket clients
+  /// (RFC 5626 §5.2, RFC 7118 §5). `null` for bindings created without
+  /// the inbound context.
+  final Endpoint? source;
+
   /// Seconds remaining until [expiresAt] given [now]. Clamped to >= 0.
   int expiresInSeconds(DateTime now) {
     final secs = expiresAt.difference(now).inSeconds;
@@ -52,6 +61,7 @@ final class Binding {
     DateTime? expiresAt,
     NameAddr? contact,
     double? q,
+    Endpoint? source,
   }) => Binding(
     aor: aor,
     contactUriKey: contactUriKey,
@@ -60,6 +70,7 @@ final class Binding {
     cseq: cseq ?? this.cseq,
     expiresAt: expiresAt ?? this.expiresAt,
     q: q ?? this.q,
+    source: source ?? this.source,
   );
 
   @override
