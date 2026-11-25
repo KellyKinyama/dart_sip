@@ -32,6 +32,39 @@ void main() {
       await server.close();
     });
 
+    test('delivers every datagram of a back-to-back send burst', () async {
+      const count = 20;
+      final got = <String>[];
+      final all = Completer<void>();
+      server.incoming.listen((msg) {
+        got.add(msg.message.callId!);
+        if (got.length == count && !all.isCompleted) all.complete();
+      });
+
+      // Fire the sends without awaiting each one, like a UAS answering a
+      // CANCEL (200) and the INVITE (487) in the same tick.
+      final sends = [
+        for (var i = 0; i < count; i++)
+          client.send(
+            utf8.encode(
+              _buildOptions(
+                toHost: '127.0.0.1',
+                toPort: server.localEndpoint.port,
+                fromPort: client.localEndpoint.port,
+              ).replaceFirst(RegExp(r'Call-ID: [^\r]*'), 'Call-ID: burst-$i'),
+            ),
+            server.localEndpoint,
+          ),
+      ];
+      await Future.wait(sends);
+
+      await all.future.timeout(
+        const Duration(seconds: 3),
+        onTimeout: () => fail('received ${got.length} of $count'),
+      );
+      expect(got, [for (var i = 0; i < count; i++) 'burst-$i']);
+    });
+
     test('round-trips an OPTIONS request and a 200 response', () async {
       final received = Completer<InboundSipMessage>();
       final responded = Completer<InboundSipMessage>();

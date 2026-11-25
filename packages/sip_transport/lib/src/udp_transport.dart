@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:io';
 
 import 'package:sip_core/sip_core.dart';
@@ -86,6 +87,10 @@ final class UdpSipTransport implements SipTransport {
   }
 
   void _onSocketEvent(RawSocketEvent event) {
+    if (event == RawSocketEvent.write) {
+      _flushSendQueue();
+      return;
+    }
     if (event != RawSocketEvent.read) return;
     final socket = _socket;
     if (socket == null) return;
@@ -163,7 +168,7 @@ final class UdpSipTransport implements SipTransport {
   }
 
   @override
-  Future<void> send(List<int> bytes, Endpoint destination) async {
+  Future<void> send(List<int> bytes, Endpoint destination) {
     final socket = _socket;
     if (socket == null) throw StateError('transport not started');
     if (destination.protocol != TransportProtocol.udp) {
@@ -171,15 +176,51 @@ final class UdpSipTransport implements SipTransport {
         'UdpSipTransport cannot send to ${destination.protocol.token}',
       );
     }
-    final written = socket.send(bytes, destination.address, destination.port);
-    if (written != bytes.length) {
-      _events?.add(
-        TransportSendShortWrite(
-          destination: destination,
-          intended: bytes.length,
-          written: written,
-        ),
-      );
+    final datagram = _QueuedDatagram(bytes, destination);
+    _sendQueue.add(datagram);
+    if (_sendQueue.length == 1) _flushSendQueue();
+    return datagram.sent.future;
+  }
+
+  // RawDatagramSocket.send is non-blocking and returns 0 when the socket
+  // cannot take the datagram yet. On Windows that happens for most
+  // back-to-back sends (e.g. a 200 to CANCEL and the 487 after it), and
+  // the datagram is otherwise lost. Unsent datagrams wait here, in order,
+  // until the socket reports it is writable again.
+  final Queue<_QueuedDatagram> _sendQueue = Queue<_QueuedDatagram>();
+
+  void _flushSendQueue() {
+    final socket = _socket;
+    if (socket == null) return;
+    while (_sendQueue.isNotEmpty) {
+      final next = _sendQueue.first;
+      final int written;
+      try {
+        written = socket.send(
+          next.bytes,
+          next.destination.address,
+          next.destination.port,
+        );
+      } catch (e, st) {
+        _sendQueue.removeFirst();
+        next.sent.completeError(e, st);
+        continue;
+      }
+      if (written == 0) {
+        socket.writeEventsEnabled = true;
+        return;
+      }
+      _sendQueue.removeFirst();
+      if (written != next.bytes.length) {
+        _events?.add(
+          TransportSendShortWrite(
+            destination: next.destination,
+            intended: next.bytes.length,
+            written: written,
+          ),
+        );
+      }
+      next.sent.complete();
     }
   }
 
@@ -189,6 +230,12 @@ final class UdpSipTransport implements SipTransport {
     _closed = true;
     await _sub?.cancel();
     _sub = null;
+    // Datagrams still waiting for the socket are dropped, as they would
+    // be by the network; their senders are released rather than failed.
+    for (final pending in _sendQueue) {
+      pending.sent.complete();
+    }
+    _sendQueue.clear();
     _socket?.close();
     _socket = null;
     await _incoming?.close();
@@ -196,4 +243,12 @@ final class UdpSipTransport implements SipTransport {
     _incoming = null;
     _events = null;
   }
+}
+
+final class _QueuedDatagram {
+  _QueuedDatagram(this.bytes, this.destination);
+
+  final List<int> bytes;
+  final Endpoint destination;
+  final Completer<void> sent = Completer<void>();
 }
