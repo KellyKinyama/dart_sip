@@ -7,3 +7,4 @@
 library;
 
 export 'src/b2bua.dart';
+export 'src/sdp_answer.dart';

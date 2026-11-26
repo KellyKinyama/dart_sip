@@ -11,6 +11,8 @@ import 'package:sip_transport/sip_transport.dart';
 import 'package:sip_uac/sip_uac.dart';
 import 'package:sip_uas/sip_uas.dart';
 
+import 'sdp_answer.dart';
+
 const _parser = SipParser();
 const _magicCookie = 'z9hG4bK';
 
@@ -80,6 +82,33 @@ final class B2buaReject extends B2buaRouteResult {
   final int statusCode;
   final String reasonPhrase;
   final List<MapEntry<String, String>> extraHeaders;
+}
+
+/// Call pickup: answer the ringing (unanswered) call [aCallId] with the
+/// party of this INVITE. The call's B-leg targets are CANCELled. Each
+/// side's offer becomes the other's answer ([sdpAnswerFromOffer]); the
+/// picker gets 488 when they share no codec. 481 when [aCallId] is not
+/// ringing.
+@immutable
+final class B2buaPickup extends B2buaRouteResult {
+  const B2buaPickup(this.aCallId);
+  final String aCallId;
+}
+
+/// Park retrieve: connect the party of this INVITE to the parked call
+/// [aCallId] in place of whoever parked it. 481 when it isn't parked.
+@immutable
+final class B2buaRetrieve extends B2buaRouteResult {
+  const B2buaRetrieve(this.aCallId);
+  final String aCallId;
+}
+
+/// From [B2bua.onRefer]: park the transferee. It is put on hold
+/// (`a=inactive`) with nobody on the other side until [B2buaRetrieve]
+/// or [B2bua.ringBack] connects someone, and the transferor is released.
+@immutable
+final class B2buaPark extends B2buaRouteResult {
+  const B2buaPark();
 }
 
 /// How a [B2buaFork] dials its targets.
@@ -199,13 +228,31 @@ sealed class B2buaCallEvent {
 
 /// A B-leg answered and the call is bridged.
 final class B2buaCallAnswered extends B2buaCallEvent {
-  const B2buaCallAnswered(super.aCallId, {this.target});
+  const B2buaCallAnswered(super.aCallId, {this.target, this.pickupCallId});
 
   /// The target that answered (one of a fork's or hunt's targets).
   final B2buaRoute? target;
 
+  /// The INVITE that picked the call up ([B2buaPickup]) instead.
+  final String? pickupCallId;
+
   @override
-  String toString() => 'B2buaCallAnswered($aCallId)';
+  String toString() =>
+      'B2buaCallAnswered($aCallId'
+      '${pickupCallId == null ? '' : ', picked up by $pickupCallId'})';
+}
+
+/// An answered call's party was parked ([B2buaPark]): it is on hold
+/// with nobody on the other side.
+final class B2buaCallParked extends B2buaCallEvent {
+  const B2buaCallParked(super.aCallId, {required this.callerParked});
+
+  /// The caller's side is parked (the callee's side parked it).
+  final bool callerParked;
+
+  @override
+  String toString() =>
+      'B2buaCallParked($aCallId, ${callerParked ? 'caller' : 'callee'})';
 }
 
 /// A party of an answered call was replaced by a transfer: the call
@@ -217,6 +264,7 @@ final class B2buaCallTransferred extends B2buaCallEvent {
     required this.callerReplaced,
     this.target,
     this.joinedCallId,
+    this.retrieveCallId,
   });
 
   /// The party on the caller's side (the A side for body rewriting) was
@@ -229,11 +277,15 @@ final class B2buaCallTransferred extends B2buaCallEvent {
   /// For an attended transfer, the call whose remaining party joined.
   final String? joinedCallId;
 
+  /// The INVITE that retrieved a parked call ([B2buaRetrieve]).
+  final String? retrieveCallId;
+
   @override
   String toString() =>
       'B2buaCallTransferred($aCallId, '
       '${callerReplaced ? 'caller' : 'callee'} replaced'
-      '${joinedCallId == null ? '' : ', joined $joinedCallId'})';
+      '${joinedCallId == null ? '' : ', joined $joinedCallId'}'
+      '${retrieveCallId == null ? '' : ', retrieved by $retrieveCallId'})';
 }
 
 /// A REFER from a party of an answered call: transfer the other party
@@ -528,6 +580,11 @@ final class B2bua {
   // Lets a mid-dialog request from either party find its peer.
   final Map<DialogId, _BridgedCall> _bridges = {};
 
+  /// Unanswered A-leg INVITEs being rung, for [B2buaPickup].
+  final Map<String, _InviteJob> _ringing = {};
+  final Map<String, _ParkedCall> _parkedByCallId = {};
+  final Map<DialogId, _ParkedCall> _parkedByDialog = {};
+
   var _started = false;
   var _stopped = false;
 
@@ -627,10 +684,22 @@ final class B2bua {
   Iterable<String> get activeCallIds =>
       _bridges.values.map((b) => b.aCallId).toSet();
 
+  /// A-leg Call-IDs of parked calls ([B2buaPark]).
+  Iterable<String> get parkedCallIds => _parkedByCallId.keys;
+
   /// Ends the answered call with [aCallId]: sends BYE on both legs and
   /// emits [B2buaCallEnded] with [B2buaEndReason.terminated]. Returns
   /// `false` when no such call is bridged.
   Future<bool> hangup(String aCallId) async {
+    final parked = _parkedByCallId[aCallId];
+    if (parked != null) {
+      _unpark(parked);
+      _emitCallEvent(
+        B2buaCallEnded(aCallId, reason: B2buaEndReason.terminated),
+      );
+      await _byeEnd(parked.end);
+      return true;
+    }
     final bridge = _bridges.values
         .where((b) => b.aCallId == aCallId)
         .firstOrNull;
@@ -752,6 +821,16 @@ final class B2bua {
             reasonPhrase,
             extraHeaders: extraHeaders,
           );
+        case B2buaPickup(aCallId: final target):
+          return await _pickup(inbound, ctx, target);
+        case B2buaRetrieve(aCallId: final target):
+          return await _retrieve(inbound, ctx, target);
+        case B2buaPark():
+          onError?.call(
+            ArgumentError('B2buaPark is a REFER decision'),
+            StackTrace.current,
+          );
+          return UasReply.status(500, 'Server Internal Error');
         case B2buaRoute() || B2buaFork() || B2buaHunt():
           plan = _planFor(decision);
       }
@@ -789,7 +868,8 @@ final class B2bua {
           aBody: rawBody,
           aContentType: contentType,
         ),
-      );
+      )..caller = (ctx: ctx, source: inbound.source, body: rawBody);
+      _ringing[aCallId] = job;
 
       final overallTimeout = plan.timeout;
       if (overallTimeout != null) {
@@ -799,10 +879,14 @@ final class B2bua {
         });
       }
 
-      return await _hunt(job, plan.stages, staged: plan.staged);
+      return await Future.any([
+        _hunt(job, plan.stages, staged: plan.staged),
+        job.pickedUp.future,
+      ]);
     } finally {
       noAnswerTimer?.cancel();
       _pendingByACallId.remove(aCallId);
+      _ringing.remove(aCallId);
     }
   }
 
@@ -827,7 +911,10 @@ final class B2bua {
       isFork: true,
       staged: true,
     ),
-    B2buaReject() => throw ArgumentError('a rejection has no plan'),
+    B2buaReject() ||
+    B2buaPickup() ||
+    B2buaRetrieve() ||
+    B2buaPark() => throw ArgumentError('$decision has no plan'),
   };
 
   /// Send one B-leg INVITE and wire provisional mirroring and the
@@ -1038,6 +1125,12 @@ final class B2bua {
     required Uint8List aBody,
     required String? aContentType,
   }) async {
+    if (job.claimed) {
+      // Picked up meanwhile.
+      await _releaseLoser(handle);
+      return UasReply.status(487, 'Request Terminated');
+    }
+    job.claimed = true;
     try {
       await handle.ack();
     } catch (e, st) {
@@ -1137,6 +1230,8 @@ final class B2bua {
   /// An in-dialog request from either party of a bridged call.
   Future<UasReply> _onInDialog(Dialog local, InboundSipMessage inbound) async {
     final req = inbound.message as SipRequest;
+    final parked = _parkedByDialog[local.id];
+    if (parked != null) return _onParkedRequest(parked, req);
     switch (req.method) {
       case 'BYE':
         return _bridgeBye(local);
@@ -1546,6 +1641,19 @@ final class B2bua {
         return UasReply.status(403, 'Forbidden');
       case B2buaReject(:final statusCode, :final reasonPhrase):
         return UasReply.status(statusCode, reasonPhrase);
+      case B2buaPickup() || B2buaRetrieve():
+        return UasReply.status(403, 'Forbidden');
+      case B2buaPark():
+        if (!identical(_bridges[localDialog.id], bridge)) {
+          return UasReply.status(481, 'Call/Transaction Does Not Exist');
+        }
+        if (bridge.transfer != null) {
+          return UasReply.status(491, 'Request Pending');
+        }
+        final transfer = _Transfer(transferor);
+        bridge.transfer = transfer;
+        unawaited(Future<void>(() => _park(bridge, transfer)));
+        return UasReply.status(202, 'Accepted');
       case final B2buaRouteResult route:
         if (!identical(_bridges[localDialog.id], bridge)) {
           return UasReply.status(481, 'Call/Transaction Does Not Exist');
@@ -1561,6 +1669,295 @@ final class B2bua {
         );
         return UasReply.status(202, 'Accepted');
     }
+  }
+
+  // ---------------- call pickup, park and retrieve ----------------
+
+  /// [ctx]'s INVITE picks up the ringing call [target].
+  Future<UasReply> _pickup(
+    InboundSipMessage inbound,
+    UasInviteContext ctx,
+    String target,
+  ) async {
+    final job = _ringing[target];
+    final caller = job?.caller;
+    if (job == null || caller == null || job.claimed) {
+      return UasReply.status(481, 'Call/Transaction Does Not Exist');
+    }
+    final req = inbound.message as SipRequest;
+    final ct = req.firstHeader('content-type')?.value().trim();
+    final pickerOffer = req.bodyBytes();
+    if (!_isSdp(ct) || !_isSdp(job.contentType)) {
+      return UasReply.status(488, 'Not Acceptable Here');
+    }
+    // Both answers follow the picker's codec preference, so both sides
+    // (and a media anchor reading the caller's answer) pick the same one.
+    final toPicker = sdpAnswerFromOffer(job.body, pickerOffer);
+    final toCaller = sdpAnswerFromOffer(
+      pickerOffer,
+      job.body,
+      keepOfferOrder: true,
+    );
+    if (toPicker == null || toCaller == null) {
+      return UasReply.status(488, 'Not Acceptable Here');
+    }
+    job.claimed = true;
+    job.pending.pickedUp = true;
+    unawaited(job.pending.cancelAll(onError));
+
+    final callerEnd = _aEnd(caller.ctx.dialog, caller.source)
+      ..remember(caller.body, job.contentType);
+    final picker = _End(
+      dialog: ctx.dialog,
+      transport: aTransport,
+      manager: aUas.manager,
+      localContact: aLocalContact,
+      destination: inbound.source,
+      store: _aDialogStore,
+      side: _Side.b,
+    )..remember(toCaller, ct);
+    _bridge(_BridgedCall(target, callerEnd, picker));
+    final callerBody = await _maybeRewrite(
+      toCaller,
+      ct,
+      target,
+      B2buaBodyPhase.bAnswerToA,
+    );
+    _emitCallEvent(B2buaCallAnswered(target, pickupCallId: req.callId));
+    job.pickedUp.complete(UasReply.ok(body: callerBody, contentType: ct));
+    return UasReply.ok(body: toPicker, contentType: ct);
+  }
+
+  /// Puts [bridge]'s transferee on hold alone and releases the
+  /// transferor.
+  Future<void> _park(_BridgedCall bridge, _Transfer transfer) async {
+    final transferor = transfer.transferor;
+    final transferee = bridge.other(transferor);
+    unawaited(_notifyTransferor(transfer, '100 Trying', done: false));
+    final ct = transferor.lastContentType;
+    final hold = await _maybeRewrite(
+      _withDirection(transferor.lastBody ?? Uint8List(0), ct, 'inactive'),
+      ct,
+      bridge.aCallId,
+      transferor.sentPhase,
+    );
+    final answer = await _reInvite(transferee, hold, ct);
+    if (!identical(bridge.transfer, transfer)) return; // transferee left
+    bridge.transfer = null;
+    if (answer == null) {
+      await _notifyTransferor(
+        transfer,
+        '500 Server Internal Error',
+        done: true,
+      );
+      return;
+    }
+    _unbridge(bridge);
+    final parked = _ParkedCall(bridge.aCallId, transferee, transferor.side);
+    _parkedByCallId[parked.aCallId] = parked;
+    _parkedByDialog[transferee.dialog.id] = parked;
+    _emitCallEvent(
+      B2buaCallParked(bridge.aCallId, callerParked: transferee.side == _Side.a),
+    );
+    if (transfer.transferorGone) return;
+    await _notifyTransferor(transfer, '200 OK', done: true);
+    await _byeEnd(transferor);
+  }
+
+  void _unpark(_ParkedCall parked) {
+    _parkedByCallId.remove(parked.aCallId);
+    _parkedByDialog.remove(parked.end.dialog.id);
+    final ringing = parked.ringBack;
+    if (ringing != null) {
+      ringing.cancelled = true;
+      unawaited(ringing.cancelAll(onError));
+    }
+  }
+
+  /// [ctx]'s INVITE takes the parked call [target]: the parked party is
+  /// re-INVITEd with its offer, and its answer answers the INVITE.
+  Future<UasReply> _retrieve(
+    InboundSipMessage inbound,
+    UasInviteContext ctx,
+    String target,
+  ) async {
+    final parked = _parkedByCallId[target];
+    if (parked == null) {
+      return UasReply.status(481, 'Call/Transaction Does Not Exist');
+    }
+    _unpark(parked);
+    final req = inbound.message as SipRequest;
+    final ct = req.firstHeader('content-type')?.value().trim();
+    final retriever = _End(
+      dialog: ctx.dialog,
+      transport: aTransport,
+      manager: aUas.manager,
+      localContact: aLocalContact,
+      destination: inbound.source,
+      store: _aDialogStore,
+      side: parked.freeSide,
+    )..remember(req.bodyBytes(), ct);
+    final answer = await _reInvite(
+      parked.end,
+      await _maybeRewrite(req.bodyBytes(), ct, target, retriever.sentPhase),
+      ct,
+    );
+    if (answer == null) {
+      _repark(parked);
+      return UasReply.status(480, 'Temporarily Unavailable');
+    }
+    final act = answer.firstHeader('content-type')?.value().trim();
+    final body = await _maybeRewrite(
+      answer.bodyBytes(),
+      act,
+      target,
+      parked.end.sentPhase,
+    );
+    _bridge(_BridgedCall(target, parked.end, retriever));
+    _emitCallEvent(
+      B2buaCallTransferred(
+        target,
+        callerReplaced: parked.freeSide == _Side.a,
+        retrieveCallId: req.callId,
+      ),
+    );
+    return UasReply.ok(body: body, contentType: act);
+  }
+
+  void _repark(_ParkedCall parked) {
+    parked.ringBack = null;
+    _parkedByCallId[parked.aCallId] = parked;
+    _parkedByDialog[parked.end.dialog.id] = parked;
+  }
+
+  /// Rings [route] for the parked call [aCallId] (e.g. back to whoever
+  /// parked it when the park times out) and connects whoever answers.
+  /// The call stays parked, and retrievable, while it rings; completes
+  /// `true` once connected, `false` when it isn't parked, nobody
+  /// answered, or it was retrieved or hung up meanwhile.
+  Future<bool> ringBack(String aCallId, B2buaRouteResult route) async {
+    final parked = _parkedByCallId[aCallId];
+    if (parked == null || parked.ringBack != null) return false;
+    final pending = _PendingInvite();
+    parked.ringBack = pending;
+    final end = parked.end;
+    final ct = end.lastContentType;
+    final plan = _planFor(route);
+    final job = _InviteJob(
+      pending: pending,
+      aCallId: aCallId,
+      body: await _maybeRewrite(
+        _withDirection(end.lastBody ?? Uint8List(0), ct, 'sendrecv'),
+        ct,
+        aCallId,
+        end.sentPhase,
+      ),
+      contentType: ct,
+      isFork: true,
+      provisional: (_, __) {},
+      answer: (job, handle, fin) async {
+        try {
+          await handle.ack();
+        } catch (e, st) {
+          onError?.call(e, st);
+        }
+        final dialog = handle.dialog;
+        if (dialog == null) return UasReply.status(500, 'Server Error');
+        final answered =
+            _bEnd(dialog, handle.ctx.destination, side: parked.freeSide)
+              ..remember(
+                fin.bodyBytes(),
+                fin.firstHeader('content-type')?.value().trim(),
+              );
+        if (!identical(_parkedByCallId[aCallId], parked) ||
+            !await _offerTo(aCallId, end, answered)) {
+          await _byeEnd(answered);
+          return UasReply.status(487, 'Request Terminated');
+        }
+        _unpark(parked);
+        _bridge(_BridgedCall(aCallId, end, answered));
+        _emitCallEvent(
+          B2buaCallTransferred(
+            aCallId,
+            callerReplaced: parked.freeSide == _Side.a,
+            target: job.targetOf[handle],
+          ),
+        );
+        return UasReply.ok();
+      },
+    );
+    final timeout = plan.timeout;
+    final timer = timeout == null
+        ? null
+        : _scheduler.schedule(timeout, () {
+            pending.timedOut = true;
+            unawaited(pending.cancelAll(onError));
+          });
+    final UasReply result;
+    try {
+      result = await _hunt(job, plan.stages, staged: plan.staged);
+    } finally {
+      timer?.cancel();
+    }
+    final ok = result is UasStatusReply && result.isSuccess;
+    if (!ok && identical(parked.ringBack, pending)) parked.ringBack = null;
+    return ok;
+  }
+
+  /// In-dialog requests from a parked party: BYE ends the call; offers
+  /// are refused (there is nobody to answer them).
+  Future<UasReply> _onParkedRequest(_ParkedCall parked, SipRequest req) async {
+    switch (req.method) {
+      case 'BYE':
+        _unpark(parked);
+        parked.end.dialog.terminate();
+        parked.end.store.remove(parked.end.dialog.id);
+        _emitCallEvent(
+          B2buaCallEnded(
+            parked.aCallId,
+            reason: parked.end.side == _Side.a
+                ? B2buaEndReason.callerHangup
+                : B2buaEndReason.calleeHangup,
+          ),
+        );
+        return UasReply.ok();
+      case 'INVITE' || 'UPDATE':
+        return UasReply.status(488, 'Not Acceptable Here');
+      case 'REFER':
+        return UasReply.status(403, 'Forbidden');
+      default:
+        return UasReply.ok();
+    }
+  }
+
+  static bool _isSdp(String? contentType) =>
+      (contentType ?? '').toLowerCase().startsWith('application/sdp');
+
+  /// [sdp] with every media direction set to [direction].
+  static Uint8List _withDirection(
+    Uint8List sdp,
+    String? contentType,
+    String direction,
+  ) {
+    if (sdp.isEmpty || !_isSdp(contentType)) return sdp;
+    final text = utf8.decode(sdp, allowMalformed: true);
+    final lines = const LineSplitter().convert(text);
+    final out = <String>[];
+    var inMedia = false;
+    for (final line in lines) {
+      if (RegExp(
+        r'^a=(sendrecv|sendonly|recvonly|inactive)\s*$',
+      ).hasMatch(line)) {
+        continue;
+      }
+      if (line.startsWith('m=')) {
+        if (inMedia) out.add('a=$direction');
+        inMedia = true;
+      }
+      if (line.isNotEmpty) out.add(line);
+    }
+    if (inMedia) out.add('a=$direction');
+    return Uint8List.fromList(utf8.encode('${out.join('\r\n')}\r\n'));
   }
 
   /// The dialog a Refer-To's `Replaces` names, from the B2BUA's side:
@@ -2128,6 +2525,19 @@ final class _Plan {
   final bool staged;
 }
 
+/// A parked call: [end] waits alone; [freeSide] is the side whoever
+/// connects next takes.
+final class _ParkedCall {
+  _ParkedCall(this.aCallId, this.end, this.freeSide);
+
+  final String aCallId;
+  final _End end;
+  final _Side freeSide;
+
+  /// A [B2bua.ringBack] in progress.
+  _PendingInvite? ringBack;
+}
+
 /// B-leg attempts for one unanswered A-leg INVITE.
 final class _PendingInvite {
   final Set<UacInviteHandle> handles = <UacInviteHandle>{};
@@ -2138,7 +2548,10 @@ final class _PendingInvite {
   /// The overall ring timeout expired.
   var timedOut = false;
 
-  bool get stopped => cancelled || timedOut;
+  /// Another INVITE picked the call up ([B2buaPickup]).
+  var pickedUp = false;
+
+  bool get stopped => cancelled || timedOut || pickedUp;
 
   Future<void> cancelAll(void Function(Object, StackTrace)? onError) async {
     for (final handle in handles.toList()) {
@@ -2193,6 +2606,15 @@ final class _InviteJob {
 
   /// Which route each leg dials, for [B2buaCallAnswered.target].
   final Map<UacInviteHandle, B2buaRoute> targetOf = {};
+
+  /// The ringing A-leg, for [B2buaPickup] (unset for transfers).
+  ({UasInviteContext ctx, Endpoint source, Uint8List body})? caller;
+
+  /// A 2xx or a pickup took the call; anything later is released.
+  bool claimed = false;
+
+  /// Completed with the caller's 200 when the call is picked up.
+  final Completer<UasReply> pickedUp = Completer<UasReply>();
 }
 
 /// A stage either produced the A-leg's final reply (an answer, or a 6xx

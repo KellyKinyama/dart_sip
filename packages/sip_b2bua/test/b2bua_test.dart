@@ -1414,6 +1414,7 @@ void main() {
     late _FakeTransport bT;
     late FakeScheduler sched;
     B2bua? b2bua;
+    var pickupEvents = <B2buaCallEvent>[];
 
     final peer1 = Endpoint(
       address: InternetAddress('192.0.2.21'),
@@ -1526,6 +1527,126 @@ void main() {
         '<sip:100@b2bua.test>',
       );
       expect(invite.firstHeader('privacy')!.value(), 'id');
+    });
+
+    group('pickup', () {
+      const aliceOffer =
+          'v=0\r\no=alice 1 1 IN IP4 192.0.2.10\r\ns=-\r\nc=IN IP4 192.0.2.10\r\n'
+          't=0 0\r\nm=audio 4000 RTP/AVP 0 8 101\r\na=rtpmap:0 PCMU/8000\r\n'
+          'a=rtpmap:8 PCMA/8000\r\na=rtpmap:101 telephone-event/8000\r\n'
+          'a=fmtp:101 0-15\r\na=sendrecv\r\n';
+      const carolOffer =
+          'v=0\r\no=carol 1 1 IN IP4 192.0.2.30\r\ns=-\r\nc=IN IP4 192.0.2.30\r\n'
+          't=0 0\r\nm=audio 6000 RTP/AVP 9 8 0 96\r\na=rtpmap:9 G722/8000\r\n'
+          'a=rtpmap:8 PCMA/8000\r\na=rtpmap:0 PCMU/8000\r\n'
+          'a=rtpmap:96 telephone-event/8000\r\na=fmtp:96 0-16\r\n'
+          'a=sendrecv\r\n';
+      final carolEp = Endpoint(
+        address: InternetAddress('192.0.2.30'),
+        port: 5060,
+        protocol: TransportProtocol.udp,
+      );
+
+      Future<SipRequest> ringBob({String? pickupBody}) async {
+        final events = <B2buaCallEvent>[];
+        await start(
+          (inbound) => (inbound.message as SipRequest).callId == 'a-call-1'
+              ? to(peer1)
+              : const B2buaPickup('a-call-1'),
+        );
+        b2bua!.callEvents.listen(events.add);
+        aT.receive(
+          _aLegInvite(body: aliceOffer, contentType: 'application/sdp'),
+        );
+        await _pump();
+        final bobInvite = bInvites().single;
+        respond(bobInvite, 180, 'Ringing', 'bob');
+        await _pump();
+        aT.receive(
+          _aLegInvite(
+            callId: 'a-call-2',
+            branch: 'z9hG4bK-a-2',
+            from: '<sip:carol@b2bua.test>;tag=carol',
+            body: pickupBody ?? carolOffer,
+            contentType: 'application/sdp',
+          ),
+          from: carolEp,
+        );
+        await _pump();
+        pickupEvents = events;
+        return bobInvite;
+      }
+
+      SipResponse finalFor(String callId) =>
+          aFinals().where((r) => r.callId == callId).single;
+
+      test('answers both callers with each other\'s media', () async {
+        final bobInvite = await ringBob();
+
+        expect(bRequestsFor(bobInvite, 'CANCEL'), hasLength(1));
+        final toAlice = finalFor('a-call-1');
+        final toCarol = finalFor('a-call-2');
+        expect((toAlice.statusCode, toCarol.statusCode), (200, 200));
+        final aliceAnswer = utf8.decode(toAlice.bodyBytes());
+        expect(
+          aliceAnswer,
+          contains('m=audio 6000 RTP/AVP 8 0 96\r\n'),
+          reason: "carol's numbers, no G.722",
+        );
+        expect(aliceAnswer, isNot(contains('G722')));
+        final carolAnswer = utf8.decode(toCarol.bodyBytes());
+        expect(
+          carolAnswer,
+          contains('m=audio 4000 RTP/AVP 8 0 101\r\n'),
+          reason: "alice's numbers in carol's order",
+        );
+        expect(
+          pickupEvents.whereType<B2buaCallAnswered>().single.pickupCallId,
+          'a-call-2',
+        );
+
+        respond(bobInvite, 487, 'Request Terminated', 'bob');
+        await _pump();
+        expect(aFinals().where((r) => r.callId == 'a-call-1'), hasLength(1));
+        expect(pickupEvents.whereType<B2buaCallEnded>(), isEmpty);
+
+        aT.receive(_aLegByeFor200(toAlice, cseq: 9));
+        await _pump();
+        final bye = aT.sent
+            .map((m) => _parser.parse(m.bytes))
+            .whereType<SipRequest>()
+            .where((r) => r.method == 'BYE')
+            .single;
+        expect(bye.callId, 'a-call-2', reason: "alice's BYE reaches carol");
+      });
+
+      test('a late answer from the rung phone is released', () async {
+        final bobInvite = await ringBob();
+        respond(bobInvite, 200, 'OK', 'bob');
+        await _pump();
+        expect(bRequestsFor(bobInvite, 'BYE'), hasLength(1));
+        expect(aFinals().where((r) => r.callId == 'a-call-1'), hasLength(1));
+      });
+
+      test('no common codec is 488, and the call keeps ringing', () async {
+        final bobInvite = await ringBob(
+          pickupBody: carolOffer
+              .replaceAll(' 9 8 0 96', ' 9')
+              .replaceAll(RegExp(r'a=rtpmap:(8|0|96)[^\r]*\r\n'), ''),
+        );
+        expect(finalFor('a-call-2').statusCode, 488);
+        expect(bRequestsFor(bobInvite, 'CANCEL'), isEmpty);
+        expect(aFinals().where((r) => r.callId == 'a-call-1'), isEmpty);
+      });
+
+      test('a call that is not ringing cannot be picked up', () async {
+        await start((_) => const B2buaPickup('nobody'));
+        aT.receive(
+          _aLegInvite(body: carolOffer, contentType: 'application/sdp'),
+        );
+        await _pump();
+        expect(aFinals().single.statusCode, 481);
+      });
     });
 
     test('B2buaReject answers the A-leg with its status and headers', () async {
@@ -2180,6 +2301,7 @@ void main() {
         bLocalContact: _bContact,
         routeInvite: (inbound) async {
           final req = inbound.message as SipRequest;
+          if (req.callId == 'a-call-3') return const B2buaRetrieve('a-call-1');
           final toCarol = req.callId == 'a-call-2';
           return B2buaRoute(
             destination: toCarol ? carolEp : _bPeerEp,
@@ -2193,6 +2315,7 @@ void main() {
         },
         onRefer: (r) {
           lastRefer = r;
+          if (r.referTo.uri.user == 'park') return const B2buaPark();
           return r.referTo.uri.user == 'nobody'
               ? const B2buaReject(404, 'Not Found')
               : B2buaRoute(
@@ -2503,6 +2626,138 @@ void main() {
       );
       await _pump();
       expect(sentResponses(bT, 'REFER').last.statusCode, 202);
+    });
+
+    /// bob parks alice; returns alice's 200 (for her BYE later).
+    Future<SipResponse> parkAlice() async {
+      final (bInvite, aLeg200) = await call();
+      bobRefers(bInvite, '<sip:park@b2bua.test>');
+      await _pump();
+      expect(sentResponses(bT, 'REFER').single.statusCode, 202);
+      ackNotifies(bT);
+      final hold = sentRequests(aT, 'INVITE').single;
+      final body = utf8.decode(hold.bodyBytes());
+      expect(body, contains('a=inactive'));
+      expect(body, contains('m=audio 5000'), reason: "bob's SDP, inactive");
+      aT.receive(
+        _okFor(hold, body: aliceSdp.replaceAll('a=recvonly', 'a=inactive')),
+      );
+      await _pump();
+      final done = sentRequests(bT, 'NOTIFY').last;
+      expect(utf8.decode(done.bodyBytes()), 'SIP/2.0 200 OK\r\n');
+      bT.receive(_okFor(done));
+      await _pump();
+      expect(sentRequests(bT, 'BYE').single.callId, bInvite.callId);
+      expect(events.whereType<B2buaCallParked>().single.callerParked, isTrue);
+      expect(b2bua.parkedCallIds, ['a-call-1']);
+      expect(b2bua.activeCallIds, isEmpty);
+      return aLeg200;
+    }
+
+    test('park holds the transferee alone; retrieve connects dave', () async {
+      final aLeg200 = await parkAlice();
+      const daveSdp =
+          'v=0\r\no=dave 1 1 IN IP4 192.0.2.40\r\ns=-\r\nc=IN IP4 192.0.2.40\r\n'
+          't=0 0\r\nm=audio 7000 RTP/AVP 0\r\n';
+      final daveEp = Endpoint(
+        address: InternetAddress('192.0.2.40'),
+        port: 5060,
+        protocol: TransportProtocol.udp,
+      );
+      aT.receive(
+        _aLegInvite(
+          callId: 'a-call-3',
+          branch: 'z9hG4bK-a-3',
+          from: '<sip:dave@b2bua.test>;tag=dave',
+          body: daveSdp,
+          contentType: 'application/sdp',
+        ),
+        from: daveEp,
+      );
+      await _pump();
+      final toAlice = sentRequests(aT, 'INVITE').last;
+      expect(toAlice.callId, 'a-call-1');
+      expect(utf8.decode(toAlice.bodyBytes()), daveSdp);
+      aT.receive(_okFor(toAlice, body: aliceSdp));
+      await _pump();
+
+      final daveOk = sentResponses(
+        aT,
+        'INVITE',
+      ).where((r) => r.callId == 'a-call-3' && r.statusCode == 200).single;
+      expect(utf8.decode(daveOk.bodyBytes()), aliceSdp);
+      expect(
+        events.whereType<B2buaCallTransferred>().single.retrieveCallId,
+        'a-call-3',
+      );
+      expect(b2bua.parkedCallIds, isEmpty);
+
+      aT.receive(_aLegByeFor200(aLeg200, cseq: 9));
+      await _pump();
+      final bye = sentRequests(aT, 'BYE').single;
+      expect(bye.callId, 'a-call-3', reason: "alice's BYE reaches dave");
+    });
+
+    test('a parked party can hang up, but not re-offer', () async {
+      final aLeg200 = await parkAlice();
+      aT.receive(
+        _aLegInDialogFor200(
+          'INVITE',
+          aLeg200,
+          branch: 'z9hG4bK-a-reinv',
+          cseq: 8,
+          body: aliceSdp,
+          contentType: 'application/sdp',
+        ),
+      );
+      await _pump();
+      expect(sentResponses(aT, 'INVITE').last.statusCode, 488);
+
+      aT.receive(_aLegByeFor200(aLeg200, cseq: 9));
+      await _pump();
+      expect(sentResponses(aT, 'BYE').single.statusCode, 200);
+      expect(
+        events.whereType<B2buaCallEnded>().single.reason,
+        B2buaEndReason.callerHangup,
+      );
+      expect(b2bua.parkedCallIds, isEmpty);
+    });
+
+    test('ringBack connects whoever answers to the parked party', () async {
+      await parkAlice();
+      final result = b2bua.ringBack(
+        'a-call-1',
+        B2buaRoute(
+          destination: carolEp,
+          requestUri: SipUri.parse('sip:carol@192.0.2.30'),
+          to: NameAddr.parse('<sip:carol@b2bua.test>'),
+        ),
+      );
+      await _pump();
+      final toCarol = sentRequests(bT, 'INVITE').last;
+      final offer = utf8.decode(toCarol.bodyBytes());
+      expect(offer, contains('m=audio 4000'), reason: "alice's media");
+      expect(offer, contains('a=sendrecv'));
+      expect(b2bua.parkedCallIds, ['a-call-1'], reason: 'still parked');
+      bT.receive(
+        _build200ForBLegInvite(
+          toCarol,
+          toTag: 'carol-tag',
+          contact: '<sip:carol@192.0.2.30:5060>',
+          body: carolSdp,
+          contentType: 'application/sdp',
+        ),
+        from: carolEp,
+      );
+      await _pump();
+      final reInvite = sentRequests(aT, 'INVITE').last;
+      expect(utf8.decode(reInvite.bodyBytes()), carolSdp);
+      aT.receive(_okFor(reInvite, body: aliceSdp));
+
+      expect(await result, isTrue);
+      expect(b2bua.parkedCallIds, isEmpty);
+      expect(b2bua.activeCallIds, ['a-call-1']);
+      expect(events.whereType<B2buaCallTransferred>().single.target, isNotNull);
     });
 
     test('Replaces naming someone else\'s call is refused', () async {
