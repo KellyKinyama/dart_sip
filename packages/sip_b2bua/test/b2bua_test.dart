@@ -87,12 +87,13 @@ String _aLegInvite({
   String callId = 'a-call-1',
   String body = '',
   String? contentType,
+  String from = '"Alice" <sip:alice@atlanta.example>;tag=alice',
 }) {
   final ct = contentType == null ? '' : 'Content-Type: $contentType\r\n';
   return 'INVITE sip:bob@b2bua.test SIP/2.0\r\n'
       'Via: SIP/2.0/UDP 192.0.2.10:5060;branch=$branch\r\n'
       'Max-Forwards: 70\r\n'
-      'From: "Alice" <sip:alice@atlanta.example>;tag=alice\r\n'
+      'From: $from\r\n'
       'To: "Bob" <sip:bob@b2bua.test>\r\n'
       'Call-ID: $callId\r\n'
       'CSeq: 1 INVITE\r\n'
@@ -148,6 +149,24 @@ String _buildNonFinalForBLegInvite(
       'Call-ID: $callId\r\n'
       'CSeq: $cseq\r\n'
       'Content-Length: 0\r\n\r\n';
+}
+
+/// A 200 OK (with an optional SDP body) for an in-dialog request the
+/// B2BUA sent to either party.
+String _okFor(SipRequest req, {String body = ''}) {
+  final viaLines = StringBuffer();
+  for (final h in req.headersOf('via')) {
+    viaLines.write('Via: ${h.value()}\r\n');
+  }
+  final ct = body.isEmpty ? '' : 'Content-Type: application/sdp\r\n';
+  return 'SIP/2.0 200 OK\r\n'
+      '$viaLines'
+      'From: ${req.firstHeader('from')!.value()}\r\n'
+      'To: ${req.firstHeader('to')!.value()}\r\n'
+      'Call-ID: ${req.callId}\r\n'
+      'CSeq: ${req.firstHeader('cseq')!.value()}\r\n'
+      'Contact: <sip:peer@192.0.2.99:5060>\r\n'
+      '${ct}Content-Length: ${utf8.encode(body).length}\r\n\r\n$body';
 }
 
 /// Build a 200 OK for an arbitrary B-leg request (BYE / CANCEL).
@@ -2082,6 +2101,347 @@ void main() {
         ).whereType<SipRequest>().where((r) => r.method == 'BYE'),
         hasLength(1),
       );
+    });
+  });
+
+  group('B2bua call transfer', () {
+    late _FakeTransport aT;
+    late _FakeTransport bT;
+    late B2bua b2bua;
+    late List<B2buaCallEvent> events;
+    final carolEp = Endpoint(
+      address: InternetAddress('192.0.2.30'),
+      port: 5060,
+      protocol: TransportProtocol.udp,
+    );
+    const aliceSdp =
+        'v=0\r\no=alice 1 1 IN IP4 192.0.2.10\r\ns=-\r\nc=IN IP4 192.0.2.10\r\n'
+        't=0 0\r\nm=audio 4000 RTP/AVP 0\r\na=recvonly\r\n';
+    const bobSdp =
+        'v=0\r\no=bob 1 1 IN IP4 192.0.2.20\r\ns=-\r\nc=IN IP4 192.0.2.20\r\n'
+        't=0 0\r\nm=audio 5000 RTP/AVP 0\r\n';
+    const carolSdp =
+        'v=0\r\no=carol 1 1 IN IP4 192.0.2.30\r\ns=-\r\nc=IN IP4 192.0.2.30\r\n'
+        't=0 0\r\nm=audio 6000 RTP/AVP 0\r\n';
+    B2buaTransferRequest? lastRefer;
+
+    List<SipRequest> sentRequests(_FakeTransport t, String method) {
+      final seen = <String>{};
+      return t.sent
+          .map((m) => _parser.parse(m.bytes))
+          .whereType<SipRequest>()
+          .where(
+            (r) => r.method == method && seen.add(r.parseVias().first.branch!),
+          )
+          .toList();
+    }
+
+    List<SipResponse> sentResponses(_FakeTransport t, String method) => t.sent
+        .map((m) => _parser.parse(m.bytes))
+        .whereType<SipResponse>()
+        .where((r) => r.parseCSeq().method == method)
+        .toList();
+
+    setUp(() async {
+      aT = _FakeTransport(localEndpoint: _aLocalEp, defaultPeer: _aPeerEp);
+      bT = _FakeTransport(localEndpoint: _bLocalEp, defaultPeer: _bPeerEp);
+      events = [];
+      lastRefer = null;
+      b2bua = B2bua(
+        aTransport: aT,
+        bTransport: bT,
+        aLocalContact: _aContact,
+        bLocalContact: _bContact,
+        routeInvite: (inbound) async {
+          final req = inbound.message as SipRequest;
+          final toCarol = req.callId == 'a-call-2';
+          return B2buaRoute(
+            destination: toCarol ? carolEp : _bPeerEp,
+            requestUri: SipUri.parse(
+              toCarol ? 'sip:carol@192.0.2.30' : 'sip:bob@192.0.2.20',
+            ),
+            to: NameAddr.parse(
+              toCarol ? '<sip:carol@b2bua.test>' : '<sip:bob@b2bua.test>',
+            ),
+          );
+        },
+        onRefer: (r) {
+          lastRefer = r;
+          return r.referTo.uri.user == 'nobody'
+              ? const B2buaReject(404, 'Not Found')
+              : B2buaRoute(
+                  destination: carolEp,
+                  requestUri: SipUri.parse('sip:carol@192.0.2.30'),
+                  to: NameAddr.parse('<sip:carol@b2bua.test>'),
+                );
+        },
+      );
+      b2bua.callEvents.listen(events.add);
+      await b2bua.start();
+    });
+
+    tearDown(() async {
+      await b2bua.stop();
+      await aT.close();
+      await bT.close();
+    });
+
+    /// alice (A) calls bob (B), bob answers. Returns bob's INVITE and
+    /// alice's 200.
+    Future<(SipRequest, SipResponse)> call() async {
+      aT.receive(_aLegInvite(body: aliceSdp, contentType: 'application/sdp'));
+      await _pump();
+      final bInvite = sentRequests(bT, 'INVITE').single;
+      bT.receive(
+        _build200ForBLegInvite(
+          bInvite,
+          toTag: 'bob-tag',
+          body: bobSdp,
+          contentType: 'application/sdp',
+        ),
+      );
+      await _pump();
+      final aLeg200 = aT.sent
+          .map((m) => _parser.parse(m.bytes))
+          .whereType<SipResponse>()
+          .firstWhere((r) => r.statusCode == 200);
+      return (bInvite, aLeg200);
+    }
+
+    void bobRefers(SipRequest bInvite, String referTo) => bT.receive(
+      _bLegInDialogFromCallee(
+        'REFER',
+        bInvite,
+        calleeTag: 'bob-tag',
+        branch: 'z9hG4bK-refer-1',
+        cseq: 5,
+        extraHeaders: [MapEntry('Refer-To', referTo)],
+      ),
+    );
+
+    /// Answers every NOTIFY the B2BUA sent on [t] so far.
+    void ackNotifies(_FakeTransport t) {
+      for (final n in sentRequests(t, 'NOTIFY')) {
+        t.receive(_okFor(n));
+      }
+    }
+
+    test('blind transfer: the callee REFERs, carol replaces bob', () async {
+      final (bInvite, aLeg200) = await call();
+
+      bobRefers(bInvite, '<sip:carol@b2bua.test>');
+      await _pump();
+
+      expect(sentResponses(bT, 'REFER').single.statusCode, 202);
+      expect(lastRefer!.fromCaller, isFalse);
+      expect(lastRefer!.aCallId, 'a-call-1');
+      final trying = sentRequests(bT, 'NOTIFY').single;
+      expect(utf8.decode(trying.bodyBytes()), 'SIP/2.0 100 Trying\r\n');
+      expect(trying.firstHeader('event')!.value(), 'refer');
+      ackNotifies(bT);
+
+      final toCarol = sentRequests(bT, 'INVITE').last;
+      expect(toCarol.requestUri, 'sip:carol@192.0.2.30');
+      final offer = utf8.decode(toCarol.bodyBytes());
+      expect(offer, contains('m=audio 4000'), reason: "alice's media");
+      expect(offer, contains('a=sendrecv'), reason: 'taken off hold');
+      expect(offer, isNot(contains('a=recvonly')));
+
+      bT.receive(
+        _build200ForBLegInvite(
+          toCarol,
+          toTag: 'carol-tag',
+          contact: '<sip:carol@192.0.2.30:5060>',
+          body: carolSdp,
+          contentType: 'application/sdp',
+        ),
+        from: carolEp,
+      );
+      await _pump();
+      final reInvite = sentRequests(aT, 'INVITE').single;
+      expect(reInvite.callId, 'a-call-1');
+      expect(utf8.decode(reInvite.bodyBytes()), carolSdp);
+      aT.receive(_okFor(reInvite, body: aliceSdp));
+      await _pump();
+
+      final done = sentRequests(bT, 'NOTIFY').last;
+      expect(utf8.decode(done.bodyBytes()), 'SIP/2.0 200 OK\r\n');
+      expect(
+        done.firstHeader('subscription-state')!.value(),
+        startsWith('terminated'),
+      );
+      bT.receive(_okFor(done));
+      await _pump();
+      final bye = sentRequests(bT, 'BYE').single;
+      expect(bye.callId, bInvite.callId, reason: 'bob is released');
+      expect(
+        events.whereType<B2buaCallTransferred>().single.callerReplaced,
+        isFalse,
+      );
+
+      // alice's next BYE reaches carol.
+      aT.receive(_aLegByeFor200(aLeg200, cseq: 9));
+      await _pump();
+      expect(sentRequests(bT, 'BYE').last.callId, toCarol.callId);
+    });
+
+    test('a failed transfer reports the status and keeps the call', () async {
+      final (bInvite, aLeg200) = await call();
+      bobRefers(bInvite, '<sip:carol@b2bua.test>');
+      await _pump();
+      ackNotifies(bT);
+      final toCarol = sentRequests(bT, 'INVITE').last;
+
+      bT.receive(
+        _buildNonFinalForBLegInvite(toCarol, code: 486, reason: 'Busy Here'),
+        from: carolEp,
+      );
+      await _pump();
+
+      final failed = sentRequests(bT, 'NOTIFY').last;
+      expect(utf8.decode(failed.bodyBytes()), 'SIP/2.0 486 Busy Here\r\n');
+      expect(sentRequests(bT, 'BYE'), isEmpty);
+      expect(events.whereType<B2buaCallTransferred>(), isEmpty);
+      aT.receive(_aLegByeFor200(aLeg200, cseq: 9));
+      await _pump();
+      expect(
+        sentRequests(bT, 'BYE').single.callId,
+        bInvite.callId,
+        reason: 'still bridged to bob',
+      );
+    });
+
+    test('a refused target answers the REFER itself', () async {
+      final (bInvite, _) = await call();
+
+      bobRefers(bInvite, '<sip:nobody@b2bua.test>');
+      await _pump();
+
+      expect(sentResponses(bT, 'REFER').single.statusCode, 404);
+      expect(sentRequests(bT, 'NOTIFY'), isEmpty);
+    });
+
+    test('the transferor may hang up before the target answers', () async {
+      final (bInvite, _) = await call();
+      bobRefers(bInvite, '<sip:carol@b2bua.test>');
+      await _pump();
+      ackNotifies(bT);
+      final toCarol = sentRequests(bT, 'INVITE').last;
+
+      bT.receive(_bLegByeFromCallee(bInvite, calleeTag: 'bob-tag', cseq: 6));
+      await _pump();
+      expect(sentRequests(aT, 'BYE'), isEmpty, reason: 'alice stays');
+      expect(events.whereType<B2buaCallEnded>(), isEmpty);
+
+      bT.receive(
+        _build200ForBLegInvite(
+          toCarol,
+          toTag: 'carol-tag',
+          contact: '<sip:carol@192.0.2.30:5060>',
+          body: carolSdp,
+          contentType: 'application/sdp',
+        ),
+        from: carolEp,
+      );
+      await _pump();
+      aT.receive(_okFor(sentRequests(aT, 'INVITE').single, body: aliceSdp));
+      await _pump();
+
+      expect(events.whereType<B2buaCallTransferred>(), hasLength(1));
+      expect(sentRequests(bT, 'BYE'), isEmpty, reason: 'bob already left');
+    });
+
+    test(
+      'attended transfer joins alice and carol, releases bob twice',
+      () async {
+        final (bInvite, aLeg200) = await call();
+        // bob calls carol (consultation): bob is the A side of call 2.
+        aT.receive(
+          _aLegInvite(
+            callId: 'a-call-2',
+            branch: 'z9hG4bK-a-2',
+            from: '<sip:bob@b2bua.test>;tag=bob2',
+            body: bobSdp,
+            contentType: 'application/sdp',
+          ),
+          from: _bPeerEp,
+        );
+        await _pump();
+        final toCarol = sentRequests(bT, 'INVITE').last;
+        bT.receive(
+          _build200ForBLegInvite(
+            toCarol,
+            toTag: 'carol-tag',
+            contact: '<sip:carol@192.0.2.30:5060>',
+            body: carolSdp,
+            contentType: 'application/sdp',
+          ),
+          from: carolEp,
+        );
+        await _pump();
+        final bob2Ok = aT.sent
+            .map((m) => _parser.parse(m.bytes))
+            .whereType<SipResponse>()
+            .lastWhere((r) => r.statusCode == 200 && r.callId == 'a-call-2');
+        final pbxTag = bob2Ok.parseTo().tag!;
+
+        bobRefers(
+          bInvite,
+          '<sip:carol@b2bua.test?Replaces=a-call-2%3Bto-tag%3D$pbxTag'
+          '%3Bfrom-tag%3Dbob2>',
+        );
+        await _pump();
+        expect(sentResponses(bT, 'REFER').single.statusCode, 202);
+        expect(lastRefer, isNull, reason: 'no routing needed');
+        ackNotifies(bT);
+
+        // carol first gets alice's media (off hold) ...
+        final toCarolAgain = sentRequests(bT, 'INVITE').last;
+        expect(toCarolAgain.callId, toCarol.callId);
+        expect(utf8.decode(toCarolAgain.bodyBytes()), contains('m=audio 4000'));
+        bT.receive(_okFor(toCarolAgain, body: carolSdp), from: carolEp);
+        await _pump();
+        // ... then alice gets carol's.
+        final toAlice = sentRequests(aT, 'INVITE').single;
+        expect(toAlice.callId, 'a-call-1');
+        expect(utf8.decode(toAlice.bodyBytes()), carolSdp);
+        aT.receive(_okFor(toAlice, body: aliceSdp));
+        await _pump();
+        final done = sentRequests(bT, 'NOTIFY').last;
+        expect(utf8.decode(done.bodyBytes()), 'SIP/2.0 200 OK\r\n');
+        bT.receive(_okFor(done));
+        await _pump();
+
+        expect(sentRequests(bT, 'BYE').single.callId, bInvite.callId);
+        expect(sentRequests(aT, 'BYE').single.callId, 'a-call-2');
+        expect(
+          events.whereType<B2buaCallTransferred>().single.joinedCallId,
+          'a-call-2',
+        );
+        expect(
+          events.whereType<B2buaCallEnded>().single,
+          isA<B2buaCallEnded>()
+              .having((e) => e.aCallId, 'call', 'a-call-2')
+              .having((e) => e.reason, 'reason', B2buaEndReason.transferred),
+        );
+        expect(b2bua.activeCallIds, ['a-call-1']);
+
+        aT.receive(_aLegByeFor200(aLeg200, cseq: 9));
+        await _pump();
+        expect(sentRequests(bT, 'BYE').last.callId, toCarol.callId);
+      },
+    );
+
+    test('Replaces naming someone else\'s call is refused', () async {
+      final (bInvite, _) = await call();
+
+      bobRefers(
+        bInvite,
+        '<sip:carol@b2bua.test?Replaces=a-call-1%3Bto-tag%3Dx%3Bfrom-tag%3Dalice>',
+      );
+      await _pump();
+
+      expect(sentResponses(bT, 'REFER').single.statusCode, 481);
     });
   });
 }

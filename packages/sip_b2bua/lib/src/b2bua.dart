@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:math';
 import 'dart:typed_data';
 
@@ -201,6 +202,57 @@ final class B2buaCallAnswered extends B2buaCallEvent {
   String toString() => 'B2buaCallAnswered($aCallId)';
 }
 
+/// A party of an answered call was replaced by a transfer: the call
+/// keeps its A-leg Call-ID, and [target] (blind transfer) or the other
+/// call's party (attended) is now connected.
+final class B2buaCallTransferred extends B2buaCallEvent {
+  const B2buaCallTransferred(
+    super.aCallId, {
+    required this.callerReplaced,
+    this.target,
+    this.joinedCallId,
+  });
+
+  /// The party on the caller's side (the A side for body rewriting) was
+  /// replaced; otherwise the callee's side was.
+  final bool callerReplaced;
+
+  /// The route that answered a blind transfer.
+  final B2buaRoute? target;
+
+  /// For an attended transfer, the call whose remaining party joined.
+  final String? joinedCallId;
+
+  @override
+  String toString() =>
+      'B2buaCallTransferred($aCallId, '
+      '${callerReplaced ? 'caller' : 'callee'} replaced'
+      '${joinedCallId == null ? '' : ', joined $joinedCallId'})';
+}
+
+/// A REFER from a party of an answered call: transfer the other party
+/// (the transferee) to [referTo] (RFC 3515 blind transfer).
+final class B2buaTransferRequest {
+  const B2buaTransferRequest({
+    required this.aCallId,
+    required this.referTo,
+    required this.fromCaller,
+    required this.refer,
+  });
+
+  final String aCallId;
+  final NameAddr referTo;
+
+  /// The transferor is the party on the caller's side.
+  final bool fromCaller;
+  final SipRequest refer;
+}
+
+/// Decides a blind transfer: where to dial the transferee to, or a
+/// rejection (its status answers the REFER). `null` answers 403.
+typedef B2buaReferFn =
+    FutureOr<B2buaRouteResult?> Function(B2buaTransferRequest request);
+
 enum B2buaEndReason {
   /// The INVITE got a final non-2xx response: a [B2buaReject], no route,
   /// or every B-leg failed. See [B2buaCallEnded.statusCode].
@@ -220,6 +272,10 @@ enum B2buaEndReason {
 
   /// The answered call was ended locally with [B2bua.hangup].
   terminated,
+
+  /// An attended transfer joined this call's remaining party into
+  /// another call ([B2buaCallTransferred.joinedCallId]).
+  transferred,
 }
 
 final class B2buaCallEnded extends B2buaCallEvent {
@@ -321,6 +377,7 @@ final class B2bua {
     this.ringTimeout,
     this.noAnswerStatus = 480,
     this.noAnswerReason = 'Temporarily Unavailable',
+    this.onRefer,
   }) : _aDialogStore = aDialogStore ?? InMemoryDialogStore(),
        _bDialogStore = bDialogStore ?? InMemoryDialogStore(),
        _scheduler = scheduler,
@@ -400,6 +457,13 @@ final class B2bua {
   /// Final response sent to the A-leg when a ring timeout expires.
   final int noAnswerStatus;
   final String noAnswerReason;
+
+  /// Handles REFER locally as call transfer (RFC 3515, 3891): blind
+  /// transfers are dialled where this callback says; a Refer-To with
+  /// `Replaces` naming another call of the same transferor joins the two
+  /// remaining parties (attended transfer). When `null`, REFER is
+  /// relayed to the other party unchanged.
+  final B2buaReferFn? onRefer;
 
   final DialogStore _aDialogStore;
   final DialogStore _bDialogStore;
@@ -635,9 +699,7 @@ final class B2bua {
         return UasReply.status(487, 'Request Terminated');
       }
 
-      final List<B2buaHuntStage> stages;
-      final Duration? overallTimeout;
-      final bool isFork;
+      final _Plan plan;
       switch (decision) {
         case null:
           return UasReply.status(404, 'Not Found');
@@ -651,22 +713,8 @@ final class B2bua {
             reasonPhrase,
             extraHeaders: extraHeaders,
           );
-        case B2buaRoute():
-          stages = [
-            B2buaHuntStage(targets: [decision], mode: B2buaForkMode.sequential),
-          ];
-          overallTimeout = decision.ringTimeout ?? ringTimeout;
-          isFork = false;
-        case B2buaFork():
-          stages = [
-            B2buaHuntStage(targets: decision.targets, mode: decision.mode),
-          ];
-          overallTimeout = decision.ringTimeout ?? ringTimeout;
-          isFork = true;
-        case B2buaHunt():
-          stages = decision.stages;
-          overallTimeout = decision.ringTimeout;
-          isFork = true;
+        case B2buaRoute() || B2buaFork() || B2buaHunt():
+          plan = _planFor(decision);
       }
 
       try {
@@ -687,7 +735,7 @@ final class B2bua {
           B2buaBodyPhase.aOfferToB,
         ),
         contentType: contentType,
-        isFork: isFork,
+        isFork: plan.isFork,
         provisional: (code, reason) => ctx
             .sendProvisional(UasReply.status(code, reason))
             .catchError((Object e, StackTrace st) {
@@ -704,6 +752,7 @@ final class B2bua {
         ),
       );
 
+      final overallTimeout = plan.timeout;
       if (overallTimeout != null) {
         noAnswerTimer = _scheduler.schedule(overallTimeout, () {
           pending.timedOut = true;
@@ -711,12 +760,36 @@ final class B2bua {
         });
       }
 
-      return await _hunt(job, stages, staged: decision is B2buaHunt);
+      return await _hunt(job, plan.stages, staged: plan.staged);
     } finally {
       noAnswerTimer?.cancel();
       _pendingByACallId.remove(aCallId);
     }
   }
+
+  _Plan _planFor(B2buaRouteResult decision) => switch (decision) {
+    B2buaRoute() => _Plan(
+      [
+        B2buaHuntStage(targets: [decision], mode: B2buaForkMode.sequential),
+      ],
+      decision.ringTimeout ?? ringTimeout,
+      isFork: false,
+      staged: false,
+    ),
+    B2buaFork() => _Plan(
+      [B2buaHuntStage(targets: decision.targets, mode: decision.mode)],
+      decision.ringTimeout ?? ringTimeout,
+      isFork: true,
+      staged: false,
+    ),
+    B2buaHunt() => _Plan(
+      decision.stages,
+      decision.ringTimeout,
+      isFork: true,
+      staged: true,
+    ),
+    B2buaReject() => throw ArgumentError('a rejection has no plan'),
+  };
 
   /// Send one B-leg INVITE and wire provisional mirroring and the
   /// per-target ring timeout. Returns `null` if the INVITE could not
@@ -1097,6 +1170,22 @@ final class B2bua {
     }
     final local = bridge.endOf(localDialog.id);
     final route = bridge.other(local);
+    final transfer = bridge.transfer;
+    if (transfer != null && identical(transfer.transferor, local)) {
+      // The transferor leaves (common after a blind transfer's 202): the
+      // transferee stays for the transfer target.
+      transfer.transferorGone = true;
+      _bridges.remove(local.dialog.id);
+      local.dialog.terminate();
+      local.store.remove(local.dialog.id);
+      return UasReply.ok();
+    }
+    if (transfer != null) {
+      // The transferee hung up: abandon the transfer.
+      transfer.pending.cancelled = true;
+      unawaited(transfer.pending.cancelAll(onError));
+      bridge.transfer = null;
+    }
     // BYE terminates the bridge.
     _unbridge(bridge);
     _emitCallEvent(
@@ -1249,6 +1338,7 @@ final class B2bua {
   /// referring leg is expected to drive its own NOTIFYs end-to-end
   /// once the referred party answers.
   Future<UasReply> _bridgeRefer(Dialog localDialog, SipRequest req) async {
+    if (onRefer != null) return _transfer(localDialog, req);
     final route = _peerOf(localDialog.id);
     if (route == null) {
       return UasReply.status(481, 'Call/Transaction Does Not Exist');
@@ -1331,6 +1421,394 @@ final class B2bua {
       return UasReply.status(500, 'Server Internal Error');
     }
   }
+
+  // ---------------- call transfer (RFC 3515, RFC 3891) ----------------
+
+  Future<UasReply> _transfer(Dialog localDialog, SipRequest req) async {
+    final bridge = _bridges[localDialog.id];
+    if (bridge == null) {
+      return UasReply.status(481, 'Call/Transaction Does Not Exist');
+    }
+    if (bridge.transfer != null) {
+      return UasReply.status(491, 'Request Pending');
+    }
+    final NameAddr referTo;
+    try {
+      referTo = NameAddr.parse(req.firstHeader('refer-to')?.value() ?? '');
+    } on Object {
+      return UasReply.status(400, 'Bad Refer-To');
+    }
+    final transferor = bridge.endOf(localDialog.id);
+
+    final replaces = _replacesOf(referTo);
+    if (replaces != null) {
+      final other = _bridges[replaces];
+      final otherTransferor = other?.endOf(replaces);
+      if (other == null ||
+          identical(other, bridge) ||
+          otherTransferor!.dialog.remoteUri.uri.toString() !=
+              transferor.dialog.remoteUri.uri.toString()) {
+        return UasReply.status(481, 'Call/Transaction Does Not Exist');
+      }
+      final transfer = _Transfer(transferor);
+      bridge.transfer = transfer;
+      other.transfer = _Transfer(otherTransferor);
+      unawaited(
+        Future<void>(() => _join(bridge, transfer, other, otherTransferor)),
+      );
+      return UasReply.status(202, 'Accepted');
+    }
+
+    final B2buaRouteResult? decision;
+    try {
+      decision = await onRefer!(
+        B2buaTransferRequest(
+          aCallId: bridge.aCallId,
+          referTo: referTo,
+          fromCaller: transferor.side == _Side.a,
+          refer: req,
+        ),
+      );
+    } catch (e, st) {
+      onError?.call(e, st);
+      return UasReply.status(500, 'Server Internal Error');
+    }
+    switch (decision) {
+      case null:
+        return UasReply.status(403, 'Forbidden');
+      case B2buaReject(:final statusCode, :final reasonPhrase):
+        return UasReply.status(statusCode, reasonPhrase);
+      case final B2buaRouteResult route:
+        final transfer = _Transfer(transferor);
+        bridge.transfer = transfer;
+        // After the 202 has gone out.
+        unawaited(
+          Future<void>(() => _blindTransfer(bridge, transfer, _planFor(route))),
+        );
+        return UasReply.status(202, 'Accepted');
+    }
+  }
+
+  /// The dialog a Refer-To's `Replaces` names, from the B2BUA's side:
+  /// `to-tag` is ours, `from-tag` the transferor's.
+  static DialogId? _replacesOf(NameAddr referTo) {
+    final raw =
+        referTo.uri.headers['Replaces'] ?? referTo.uri.headers['replaces'];
+    if (raw == null) return null;
+    final parts = Uri.decodeComponent(raw).split(';');
+    String? param(String name) => parts
+        .skip(1)
+        .map((p) => p.trim().split('='))
+        .where((kv) => kv.length == 2 && kv[0].toLowerCase() == name)
+        .map((kv) => kv[1])
+        .firstOrNull;
+    final toTag = param('to-tag');
+    final fromTag = param('from-tag');
+    if (toTag == null || fromTag == null) return null;
+    return DialogId(
+      callId: parts.first.trim(),
+      localTag: toTag,
+      remoteTag: fromTag,
+    );
+  }
+
+  Future<void> _blindTransfer(
+    _BridgedCall bridge,
+    _Transfer transfer,
+    _Plan plan,
+  ) async {
+    final transferee = bridge.other(transfer.transferor);
+    unawaited(_notifyTransferor(transfer, '100 Trying', done: false));
+    final ct = transferee.lastContentType;
+    final job = _InviteJob(
+      pending: transfer.pending,
+      aCallId: bridge.aCallId,
+      body: await _maybeRewrite(
+        _offHold(transferee.lastBody ?? Uint8List(0), ct),
+        ct,
+        bridge.aCallId,
+        transferee.sentPhase,
+      ),
+      contentType: ct,
+      isFork: true,
+      provisional: (code, reason) {
+        if (code == 180 && transfer.ringing++ == 0) {
+          unawaited(_notifyTransferor(transfer, '180 Ringing', done: false));
+        }
+      },
+      answer: (job, handle, fin) =>
+          _completeTransfer(bridge, transfer, job, handle, fin),
+    );
+    final timeout = plan.timeout;
+    final timer = timeout == null
+        ? null
+        : _scheduler.schedule(timeout, () {
+            transfer.pending.timedOut = true;
+            unawaited(transfer.pending.cancelAll(onError));
+          });
+    final UasReply result;
+    try {
+      result = await _hunt(job, plan.stages, staged: plan.staged);
+    } finally {
+      timer?.cancel();
+    }
+    if (result is UasStatusReply && result.isSuccess) return;
+    // Failed: the original call goes on (unless someone left).
+    if (!identical(bridge.transfer, transfer)) return;
+    bridge.transfer = null;
+    final code = result is UasStatusReply ? result.code : 500;
+    await _notifyTransferor(transfer, '$code ${_reason(code)}', done: true);
+    if (transfer.transferorGone) {
+      _unbridge(bridge);
+      _emitCallEvent(
+        B2buaCallEnded(bridge.aCallId, reason: B2buaEndReason.terminated),
+      );
+      await _byeEnd(transferee);
+    }
+  }
+
+  /// The transfer target answered: re-INVITE the transferee towards it,
+  /// swap it into the bridge, release the transferor.
+  Future<UasReply> _completeTransfer(
+    _BridgedCall bridge,
+    _Transfer transfer,
+    _InviteJob job,
+    UacInviteHandle handle,
+    SipResponse fin,
+  ) async {
+    try {
+      await handle.ack();
+    } catch (e, st) {
+      onError?.call(e, st);
+    }
+    final dialog = handle.dialog;
+    final transferor = transfer.transferor;
+    final transferee = bridge.other(transferor);
+    if (dialog == null) return UasReply.status(500, 'Server Internal Error');
+    final target = _bEnd(dialog, handle.ctx.destination, side: transferor.side)
+      ..remember(
+        fin.bodyBytes(),
+        fin.firstHeader('content-type')?.value().trim(),
+      );
+    if (!identical(bridge.transfer, transfer)) {
+      // The transferee left meanwhile.
+      await _byeEnd(target);
+      return UasReply.status(487, 'Request Terminated');
+    }
+    if (!await _offerTo(bridge.aCallId, transferee, target)) {
+      await _byeEnd(target);
+      return UasReply.status(500, 'Server Internal Error');
+    }
+    _bridges.remove(transferor.dialog.id);
+    if (identical(bridge.x, transferor)) {
+      bridge.x = target;
+    } else {
+      bridge.y = target;
+    }
+    _bridges[target.dialog.id] = bridge;
+    bridge.transfer = null;
+    _emitCallEvent(
+      B2buaCallTransferred(
+        bridge.aCallId,
+        callerReplaced: transferor.side == _Side.a,
+        target: job.targetOf[handle],
+      ),
+    );
+    await _releaseTransferor(transfer);
+    return UasReply.ok();
+  }
+
+  /// Attended transfer: [bridge]'s transferee and [other]'s remaining
+  /// party become one call (keeping [bridge]'s A-leg Call-ID); the
+  /// transferor's ends of both calls are released.
+  Future<void> _join(
+    _BridgedCall bridge,
+    _Transfer transfer,
+    _BridgedCall other,
+    _End otherTransferor,
+  ) async {
+    final transferee = bridge.other(transfer.transferor);
+    final joined = other.other(otherTransferor);
+    // The joining party takes the transferor's rewriter side.
+    final target = joined.withSide(transfer.transferor.side);
+    unawaited(_notifyTransferor(transfer, '100 Trying', done: false));
+    // First the joiner gets the transferee's media, then the transferee
+    // gets the joiner's answer.
+    final ok =
+        await _offerTo(bridge.aCallId, transferee, target, reInvite: true) &&
+        identical(bridge.transfer, transfer);
+    other.transfer = null;
+    if (!ok) {
+      if (identical(bridge.transfer, transfer)) bridge.transfer = null;
+      await _notifyTransferor(
+        transfer,
+        '500 Server Internal Error',
+        done: true,
+      );
+      return;
+    }
+    _unbridge(bridge);
+    _unbridge(other);
+    bridge.transfer = null;
+    if (identical(bridge.x, transfer.transferor)) {
+      bridge.x = target;
+    } else {
+      bridge.y = target;
+    }
+    _bridge(bridge);
+    _emitCallEvent(
+      B2buaCallTransferred(
+        bridge.aCallId,
+        callerReplaced: transfer.transferor.side == _Side.a,
+        joinedCallId: other.aCallId,
+      ),
+    );
+    _emitCallEvent(
+      B2buaCallEnded(other.aCallId, reason: B2buaEndReason.transferred),
+    );
+    await Future.wait([_releaseTransferor(transfer), _byeEnd(otherTransferor)]);
+  }
+
+  /// Makes [from] and [to] talk: with [reInvite], [to] is first
+  /// re-INVITEd with [from]'s last SDP (off hold); then [from] is
+  /// re-INVITEd with [to]'s answer. Bodies pass the rewriter with each
+  /// sender's phase under [aCallId]. `false` when a re-INVITE fails.
+  Future<bool> _offerTo(
+    String aCallId,
+    _End from,
+    _End to, {
+    bool reInvite = false,
+  }) async {
+    if (reInvite) {
+      final ct = from.lastContentType;
+      final answer = await _reInvite(
+        to,
+        await _maybeRewrite(
+          _offHold(from.lastBody ?? Uint8List(0), ct),
+          ct,
+          aCallId,
+          from.sentPhase,
+        ),
+        ct,
+      );
+      if (answer == null) return false;
+    }
+    final ct = to.lastContentType;
+    final offer = await _maybeRewrite(
+      to.lastBody ?? Uint8List(0),
+      ct,
+      aCallId,
+      to.sentPhase,
+    );
+    final answer = await _reInvite(from, offer, ct);
+    if (answer == null) return false;
+    // Let the rewriter (media anchor) learn the answer.
+    await _maybeRewrite(
+      answer.bodyBytes(),
+      answer.firstHeader('content-type')?.value().trim(),
+      aCallId,
+      from.sentPhase,
+    );
+    return true;
+  }
+
+  /// Sends a re-INVITE to [end]; its 2xx (ACKed, remembered) or `null`.
+  Future<SipResponse?> _reInvite(
+    _End end,
+    Uint8List body,
+    String? contentType,
+  ) async {
+    try {
+      final relayed = await _sendInviteOnDialog(
+        transport: end.transport,
+        manager: end.manager,
+        dialog: end.dialog,
+        localContact: end.localContact,
+        destination: end.destination,
+        body: body,
+        contentType: contentType,
+      );
+      final fin = relayed.fin;
+      if (fin.statusCode < 200 || fin.statusCode >= 300) return null;
+      _refreshTargetFromResponse(end.dialog, fin);
+      await _sendDialogAck(
+        transport: end.transport,
+        dialog: end.dialog,
+        cseq: relayed.cseq,
+        destination: end.destination,
+      );
+      end.remember(
+        fin.bodyBytes(),
+        fin.firstHeader('content-type')?.value().trim(),
+      );
+      return fin;
+    } catch (e, st) {
+      onError?.call(e, st);
+      return null;
+    }
+  }
+
+  Future<void> _releaseTransferor(_Transfer transfer) async {
+    if (transfer.transferorGone) return;
+    await _notifyTransferor(transfer, '200 OK', done: true);
+    await _byeEnd(transfer.transferor);
+  }
+
+  /// NOTIFY for the REFER's implicit subscription (RFC 3515 §2.4.4).
+  Future<void> _notifyTransferor(
+    _Transfer transfer,
+    String status, {
+    required bool done,
+  }) async {
+    if (transfer.transferorGone) return;
+    final end = transfer.transferor;
+    try {
+      await _sendInDialogNonInvite(
+        transport: end.transport,
+        manager: end.manager,
+        dialog: end.dialog,
+        localContact: end.localContact,
+        destination: end.destination,
+        method: 'NOTIFY',
+        body: utf8.encode('SIP/2.0 $status\r\n'),
+        contentType: 'message/sipfrag;version=2.0',
+        extraHeaders: [
+          const MapEntry('Event', 'refer'),
+          MapEntry(
+            'Subscription-State',
+            done ? 'terminated;reason=noresource' : 'active;expires=60',
+          ),
+        ],
+      );
+    } catch (e, st) {
+      onError?.call(e, st);
+    }
+  }
+
+  /// [sdp] with every hold direction turned back into `sendrecv`: the
+  /// transferee was usually held by the transferor, but its new party
+  /// must hear it.
+  static Uint8List _offHold(Uint8List sdp, String? contentType) {
+    if (sdp.isEmpty || !(contentType ?? '').startsWith('application/sdp')) {
+      return sdp;
+    }
+    final text = utf8
+        .decode(sdp, allowMalformed: true)
+        .replaceAllMapped(
+          RegExp(r'^a=(sendonly|recvonly|inactive)\r?$', multiLine: true),
+          (m) => 'a=sendrecv${m[0]!.endsWith('\r') ? '\r' : ''}',
+        );
+    return Uint8List.fromList(utf8.encode(text));
+  }
+
+  static String _reason(int code) => switch (code) {
+    480 => 'Temporarily Unavailable',
+    486 => 'Busy Here',
+    487 => 'Request Terminated',
+    603 => 'Decline',
+    404 => 'Not Found',
+    _ => code >= 500 ? 'Server Internal Error' : 'Failed',
+  };
 
   // ---------------- in-dialog request senders ----------------
 
@@ -1518,6 +1996,17 @@ final class _End {
     lastContentType = contentType;
   }
 
+  /// The same party occupying another rewriter side.
+  _End withSide(_Side side) => _End(
+    dialog: dialog,
+    transport: transport,
+    manager: manager,
+    localContact: localContact,
+    destination: destination,
+    store: store,
+    side: side,
+  )..remember(lastBody ?? Uint8List(0), lastContentType);
+
   /// The rewriter phase of an in-dialog body this party sent.
   B2buaBodyPhase get sentPhase => side == _Side.a
       ? B2buaBodyPhase.aReinviteToB
@@ -1534,6 +2023,35 @@ final class _BridgedCall {
 
   _End endOf(DialogId id) => x.dialog.id == id ? x : y;
   _End other(_End end) => identical(end, x) ? y : x;
+
+  /// A transfer in progress, started by a REFER from one party.
+  _Transfer? transfer;
+}
+
+final class _Transfer {
+  _Transfer(this.transferor);
+
+  final _End transferor;
+  final _PendingInvite pending = _PendingInvite();
+
+  /// The transferor hung up before the transfer finished.
+  bool transferorGone = false;
+  int ringing = 0;
+}
+
+/// How to dial a route, fork or hunt.
+final class _Plan {
+  _Plan(
+    this.stages,
+    this.timeout, {
+    required this.isFork,
+    required this.staged,
+  });
+
+  final List<B2buaHuntStage> stages;
+  final Duration? timeout;
+  final bool isFork;
+  final bool staged;
 }
 
 /// B-leg attempts for one unanswered A-leg INVITE.
