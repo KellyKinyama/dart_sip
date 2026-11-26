@@ -421,10 +421,9 @@ final class B2bua {
   // on the A-leg (or [cancelPending]) reach every B-leg attempt.
   final Map<String, _PendingInvite> _pendingByACallId = {};
 
-  // Confirmed bridges, keyed by both A-side and B-side DialogId.
-  // Lets a mid-dialog BYE from either leg find its peer.
-  final Map<DialogId, _BridgedCall> _confirmedByADialogId = {};
-  final Map<DialogId, _BridgedCall> _confirmedByBDialogId = {};
+  // Confirmed bridges, keyed by the DialogId of each of their two ends.
+  // Lets a mid-dialog request from either party find its peer.
+  final Map<DialogId, _BridgedCall> _bridges = {};
 
   var _started = false;
   var _stopped = false;
@@ -523,63 +522,70 @@ final class B2bua {
 
   /// A-leg Call-IDs of answered (bridged) calls.
   Iterable<String> get activeCallIds =>
-      _confirmedByADialogId.values.map((b) => b.aDialog.callId);
+      _bridges.values.map((b) => b.aCallId).toSet();
 
   /// Ends the answered call with [aCallId]: sends BYE on both legs and
   /// emits [B2buaCallEnded] with [B2buaEndReason.terminated]. Returns
   /// `false` when no such call is bridged.
   Future<bool> hangup(String aCallId) async {
-    final aId = _confirmedByADialogId.entries
-        .where((e) => e.value.aDialog.callId == aCallId)
-        .map((e) => e.key)
+    final bridge = _bridges.values
+        .where((b) => b.aCallId == aCallId)
         .firstOrNull;
-    final bridge = aId == null ? null : _takeBridgeByADialog(aId);
     if (bridge == null) return false;
+    _unbridge(bridge);
     _emitCallEvent(B2buaCallEnded(aCallId, reason: B2buaEndReason.terminated));
-    Future<void> bye({
-      required SipTransport transport,
-      required TransactionManager manager,
-      required Dialog dialog,
-      required NameAddr localContact,
-      required Endpoint destination,
-      required DialogStore store,
-    }) async {
-      try {
-        await _sendInDialogNonInvite(
-          transport: transport,
-          manager: manager,
-          dialog: dialog,
-          localContact: localContact,
-          destination: destination,
-          method: 'BYE',
-        );
-      } catch (e, st) {
-        onError?.call(e, st);
-      }
-      dialog.terminate();
-      store.remove(dialog.id);
-    }
-
-    await Future.wait([
-      bye(
-        transport: aTransport,
-        manager: aUas.manager,
-        dialog: bridge.aDialog,
-        localContact: aLocalContact,
-        destination: bridge.aDestination,
-        store: _aDialogStore,
-      ),
-      bye(
-        transport: bTransport,
-        manager: bUac.manager,
-        dialog: bridge.bDialog,
-        localContact: bLocalContact,
-        destination: bridge.bDestination,
-        store: _bDialogStore,
-      ),
-    ]);
+    await Future.wait([_byeEnd(bridge.x), _byeEnd(bridge.y)]);
     return true;
   }
+
+  /// Sends BYE on [end]'s dialog (errors reported) and forgets it.
+  Future<void> _byeEnd(_End end) async {
+    try {
+      await _sendInDialogNonInvite(
+        transport: end.transport,
+        manager: end.manager,
+        dialog: end.dialog,
+        localContact: end.localContact,
+        destination: end.destination,
+        method: 'BYE',
+      );
+    } catch (e, st) {
+      onError?.call(e, st);
+    }
+    end.dialog.terminate();
+    end.store.remove(end.dialog.id);
+  }
+
+  void _bridge(_BridgedCall bridge) {
+    _bridges[bridge.x.dialog.id] = bridge;
+    _bridges[bridge.y.dialog.id] = bridge;
+  }
+
+  void _unbridge(_BridgedCall bridge) {
+    _bridges.remove(bridge.x.dialog.id);
+    _bridges.remove(bridge.y.dialog.id);
+  }
+
+  _End _aEnd(Dialog dialog, Endpoint destination) => _End(
+    dialog: dialog,
+    transport: aTransport,
+    manager: aUas.manager,
+    localContact: aLocalContact,
+    destination: destination,
+    store: _aDialogStore,
+    side: _Side.a,
+  );
+
+  _End _bEnd(Dialog dialog, Endpoint destination, {_Side side = _Side.b}) =>
+      _End(
+        dialog: dialog,
+        transport: bTransport,
+        manager: bUac.manager,
+        localContact: bLocalContact,
+        destination: destination,
+        store: _bDialogStore,
+        side: side,
+      );
 
   // ---------------- A-leg INVITE handler ----------------
 
@@ -670,19 +676,32 @@ final class B2bua {
       }
 
       final contentType = inviteReq.firstHeader('content-type')?.value().trim();
+      final rawBody = inviteReq.bodyBytes();
       final job = _InviteJob(
-        ctx: ctx,
         pending: pending,
         aCallId: aCallId,
-        aDestination: inbound.source,
         body: await _maybeRewrite(
-          inviteReq.bodyBytes(),
+          rawBody,
           contentType,
           aCallId,
           B2buaBodyPhase.aOfferToB,
         ),
         contentType: contentType,
         isFork: isFork,
+        provisional: (code, reason) => ctx
+            .sendProvisional(UasReply.status(code, reason))
+            .catchError((Object e, StackTrace st) {
+              onError?.call(e, st);
+            }),
+        answer: (job, handle, fin) => _answer(
+          job,
+          handle,
+          fin,
+          ctx: ctx,
+          aDestination: inbound.source,
+          aBody: rawBody,
+          aContentType: contentType,
+        ),
       );
 
       if (overallTimeout != null) {
@@ -727,11 +746,7 @@ final class B2bua {
       if (code <= 100 || code >= 200) return;
       // A ring group would otherwise relay one 180 per device.
       if (job.isFork && !job.mirroredProvisionals.add(code)) return;
-      job.ctx
-          .sendProvisional(UasReply.status(code, rsp.reasonPhrase))
-          .catchError((Object e, StackTrace st) {
-            onError?.call(e, st);
-          });
+      job.provisional(code, rsp.reasonPhrase);
     });
 
     final targetTimeout = target.ringTimeout;
@@ -835,7 +850,7 @@ final class B2bua {
       }
       final code = fin.statusCode;
       if (code >= 200 && code < 300) {
-        return _StageResult.answered(await _answer(job, handle, fin));
+        return _StageResult.answered(await job.answer(job, handle, fin));
       }
       if (!job.expired.contains(handle)) failures.add(fin);
       if (code >= 600) break;
@@ -868,7 +883,9 @@ final class B2bua {
         }
         answered = true;
         unawaited(job.pending.cancelAll(onError));
-        done.complete(_StageResult.answered(await _answer(job, handle, fin)));
+        done.complete(
+          _StageResult.answered(await job.answer(job, handle, fin)),
+        );
         return;
       }
       if (!job.expired.contains(handle)) failures.add(fin);
@@ -902,25 +919,28 @@ final class B2bua {
   Future<UasReply> _answer(
     _InviteJob job,
     UacInviteHandle handle,
-    SipResponse fin,
-  ) async {
+    SipResponse fin, {
+    required UasInviteContext ctx,
+    required Endpoint aDestination,
+    required Uint8List aBody,
+    required String? aContentType,
+  }) async {
     try {
       await handle.ack();
     } catch (e, st) {
       onError?.call(e, st);
     }
+    final ct = fin.firstHeader('content-type')?.value().trim();
     final bDialog = handle.dialog;
     if (bDialog != null) {
-      final bridge = _BridgedCall(
-        aDialog: job.ctx.dialog,
-        bDialog: bDialog,
-        aDestination: job.aDestination,
-        bDestination: handle.ctx.destination,
+      _bridge(
+        _BridgedCall(
+          job.aCallId,
+          _aEnd(ctx.dialog, aDestination)..remember(aBody, aContentType),
+          _bEnd(bDialog, handle.ctx.destination)..remember(fin.bodyBytes(), ct),
+        ),
       );
-      _confirmedByADialogId[job.ctx.dialog.id] = bridge;
-      _confirmedByBDialogId[bDialog.id] = bridge;
     }
-    final ct = fin.firstHeader('content-type')?.value().trim();
     final answerBody = await _maybeRewrite(
       fin.bodyBytes(),
       ct,
@@ -998,22 +1018,23 @@ final class B2bua {
 
   // ---------------- A-leg in-dialog (caller → callee) ----------------
 
-  Future<UasReply> _onALegInDialog(
-    Dialog aDialog,
-    InboundSipMessage inbound,
-  ) async {
+  Future<UasReply> _onALegInDialog(Dialog aDialog, InboundSipMessage inbound) =>
+      _onInDialog(aDialog, inbound);
+
+  /// An in-dialog request from either party of a bridged call.
+  Future<UasReply> _onInDialog(Dialog local, InboundSipMessage inbound) async {
     final req = inbound.message as SipRequest;
     switch (req.method) {
       case 'BYE':
-        return _bridgeBye(aDialog, isAtoB: true);
+        return _bridgeBye(local);
       case 'INVITE':
-        return _bridgeReInvite(aDialog, req, isAtoB: true);
+        return _bridgeReInvite(local, req);
       case 'UPDATE':
-        return _bridgeUpdate(aDialog, req, isAtoB: true);
+        return _bridgeUpdate(local, req);
       case 'REFER':
-        return _bridgeRefer(aDialog, req, isAtoB: true);
+        return _bridgeRefer(local, req);
       case 'NOTIFY':
-        return _bridgeNotify(aDialog, req, isAtoB: true);
+        return _bridgeNotify(local, req);
       default:
         return UasReply.status(405, 'Method Not Allowed');
     }
@@ -1038,26 +1059,8 @@ final class B2bua {
 
   // ---------------- B-leg in-dialog (callee → caller) ----------------
 
-  Future<UasReply> _onBLegInDialog(
-    Dialog bDialog,
-    InboundSipMessage inbound,
-  ) async {
-    final req = inbound.message as SipRequest;
-    switch (req.method) {
-      case 'BYE':
-        return _bridgeBye(bDialog, isAtoB: false);
-      case 'INVITE':
-        return _bridgeReInvite(bDialog, req, isAtoB: false);
-      case 'UPDATE':
-        return _bridgeUpdate(bDialog, req, isAtoB: false);
-      case 'REFER':
-        return _bridgeRefer(bDialog, req, isAtoB: false);
-      case 'NOTIFY':
-        return _bridgeNotify(bDialog, req, isAtoB: false);
-      default:
-        return UasReply.status(405, 'Method Not Allowed');
-    }
-  }
+  Future<UasReply> _onBLegInDialog(Dialog bDialog, InboundSipMessage inbound) =>
+      _onInDialog(bDialog, inbound);
 
   // ---------------- mid-dialog bridges ----------------
 
@@ -1081,64 +1084,29 @@ final class B2bua {
     }
   }
 
-  /// Resolve the A-leg Call-ID for either leg of a bridged dialog.
-  /// Used to key the rewriter on a stable id across both directions.
-  String _aCallIdFor(Dialog localDialog, {required bool isAtoB}) {
-    final bridge = isAtoB
-        ? _confirmedByADialogId[localDialog.id]
-        : _confirmedByBDialogId[localDialog.id];
-    return bridge?.aDialog.callId ?? localDialog.callId;
+  /// The other party of the bridge [localId] belongs to.
+  _End? _peerOf(DialogId localId) {
+    final bridge = _bridges[localId];
+    return bridge?.other(bridge.endOf(localId));
   }
 
-  /// Resolve the peer-leg routing for an in-dialog request that
-  /// arrived on the local leg. [isAtoB] is true when the request
-  /// arrived on the A-leg and the relay goes out on the B-leg.
-  _PeerRoute? _resolvePeer(DialogId localId, {required bool isAtoB}) {
-    final bridge = isAtoB
-        ? _confirmedByADialogId[localId]
-        : _confirmedByBDialogId[localId];
-    if (bridge == null) return null;
-    return isAtoB
-        ? _PeerRoute(
-            transport: bTransport,
-            manager: bUac.manager,
-            dialog: bridge.bDialog,
-            localContact: bLocalContact,
-            destination: bridge.bDestination,
-            bridge: bridge,
-          )
-        : _PeerRoute(
-            transport: aTransport,
-            manager: aUas.manager,
-            dialog: bridge.aDialog,
-            localContact: aLocalContact,
-            destination: bridge.aDestination,
-            bridge: bridge,
-          );
-  }
-
-  Future<UasReply> _bridgeBye(
-    Dialog localDialog, {
-    required bool isAtoB,
-  }) async {
-    final route = _resolvePeer(localDialog.id, isAtoB: isAtoB);
-    if (route == null) {
+  Future<UasReply> _bridgeBye(Dialog localDialog) async {
+    final bridge = _bridges[localDialog.id];
+    if (bridge == null) {
       return UasReply.status(481, 'Call/Transaction Does Not Exist');
     }
-    // BYE terminates the bridge — pull both entries.
-    final bridge = isAtoB
-        ? _takeBridgeByADialog(localDialog.id)
-        : _takeBridgeByBDialog(localDialog.id);
-    if (bridge != null) {
-      _emitCallEvent(
-        B2buaCallEnded(
-          bridge.aDialog.callId,
-          reason: isAtoB
-              ? B2buaEndReason.callerHangup
-              : B2buaEndReason.calleeHangup,
-        ),
-      );
-    }
+    final local = bridge.endOf(localDialog.id);
+    final route = bridge.other(local);
+    // BYE terminates the bridge.
+    _unbridge(bridge);
+    _emitCallEvent(
+      B2buaCallEnded(
+        bridge.aCallId,
+        reason: local.side == _Side.a
+            ? B2buaEndReason.callerHangup
+            : B2buaEndReason.calleeHangup,
+      ),
+    );
     try {
       final fin = await _sendInDialogNonInvite(
         transport: route.transport,
@@ -1150,7 +1118,7 @@ final class B2bua {
       );
       if (fin.statusCode >= 200 && fin.statusCode < 300) {
         route.dialog.terminate();
-        (isAtoB ? _bDialogStore : _aDialogStore).remove(route.dialog.id);
+        route.store.remove(route.dialog.id);
       }
       return UasReply.status(fin.statusCode, fin.reasonPhrase);
     } catch (e, st) {
@@ -1159,25 +1127,19 @@ final class B2bua {
     }
   }
 
-  /// Phases for an in-dialog offer from A (or B) and the peer's answer:
-  /// each phase names the leg that sent the body.
-  static (B2buaBodyPhase, B2buaBodyPhase) _inDialogPhases(bool isAtoB) => isAtoB
-      ? (B2buaBodyPhase.aReinviteToB, B2buaBodyPhase.bReinviteToA)
-      : (B2buaBodyPhase.bReinviteToA, B2buaBodyPhase.aReinviteToB);
-
-  Future<UasReply> _bridgeUpdate(
-    Dialog localDialog,
-    SipRequest req, {
-    required bool isAtoB,
-  }) async {
-    final route = _resolvePeer(localDialog.id, isAtoB: isAtoB);
-    if (route == null) {
+  Future<UasReply> _bridgeUpdate(Dialog localDialog, SipRequest req) async {
+    final bridge = _bridges[localDialog.id];
+    if (bridge == null) {
       return UasReply.status(481, 'Call/Transaction Does Not Exist');
     }
+    final local = bridge.endOf(localDialog.id);
+    final route = bridge.other(local);
     final body = req.bodyBytes();
     final contentType = req.firstHeader('content-type')?.value().trim();
-    final (phase, answerPhase) = _inDialogPhases(isAtoB);
-    final aCallId = _aCallIdFor(localDialog, isAtoB: isAtoB);
+    local.remember(body, contentType);
+    final phase = local.sentPhase;
+    final answerPhase = route.sentPhase;
+    final aCallId = bridge.aCallId;
     final rewrittenBody = await _maybeRewrite(
       body,
       contentType,
@@ -1199,6 +1161,7 @@ final class B2bua {
       if (code >= 200 && code < 300) {
         _refreshTargetFromResponse(route.dialog, fin);
         final respCt = fin.firstHeader('content-type')?.value().trim();
+        route.remember(fin.bodyBytes(), respCt);
         final respBody = await _maybeRewrite(
           fin.bodyBytes(),
           respCt,
@@ -1214,19 +1177,19 @@ final class B2bua {
     }
   }
 
-  Future<UasReply> _bridgeReInvite(
-    Dialog localDialog,
-    SipRequest req, {
-    required bool isAtoB,
-  }) async {
-    final route = _resolvePeer(localDialog.id, isAtoB: isAtoB);
-    if (route == null) {
+  Future<UasReply> _bridgeReInvite(Dialog localDialog, SipRequest req) async {
+    final bridge = _bridges[localDialog.id];
+    if (bridge == null) {
       return UasReply.status(481, 'Call/Transaction Does Not Exist');
     }
+    final local = bridge.endOf(localDialog.id);
+    final route = bridge.other(local);
     final body = req.bodyBytes();
     final contentType = req.firstHeader('content-type')?.value().trim();
-    final (phase, answerPhase) = _inDialogPhases(isAtoB);
-    final aCallId = _aCallIdFor(localDialog, isAtoB: isAtoB);
+    local.remember(body, contentType);
+    final phase = local.sentPhase;
+    final answerPhase = route.sentPhase;
+    final aCallId = bridge.aCallId;
     final rewrittenBody = await _maybeRewrite(
       body,
       contentType,
@@ -1247,6 +1210,10 @@ final class B2bua {
       final code = fin.statusCode;
       if (code >= 200 && code < 300) {
         _refreshTargetFromResponse(route.dialog, fin);
+        route.remember(
+          fin.bodyBytes(),
+          fin.firstHeader('content-type')?.value().trim(),
+        );
         // End-to-end ACK on the peer leg (RFC 3261 §13.2.2.4).
         try {
           await _sendDialogAck(
@@ -1281,12 +1248,8 @@ final class B2bua {
   /// subscription is intentionally not relayed by this slice; the
   /// referring leg is expected to drive its own NOTIFYs end-to-end
   /// once the referred party answers.
-  Future<UasReply> _bridgeRefer(
-    Dialog localDialog,
-    SipRequest req, {
-    required bool isAtoB,
-  }) async {
-    final route = _resolvePeer(localDialog.id, isAtoB: isAtoB);
+  Future<UasReply> _bridgeRefer(Dialog localDialog, SipRequest req) async {
+    final route = _peerOf(localDialog.id);
     if (route == null) {
       return UasReply.status(481, 'Call/Transaction Does Not Exist');
     }
@@ -1329,12 +1292,8 @@ final class B2bua {
   /// and (when present) `Subscription-Expires`, plus body and
   /// Content-Type (typically `message/sipfrag`), to the peer leg.
   /// Missing `Event` or `Subscription-State` is rejected locally.
-  Future<UasReply> _bridgeNotify(
-    Dialog localDialog,
-    SipRequest req, {
-    required bool isAtoB,
-  }) async {
-    final route = _resolvePeer(localDialog.id, isAtoB: isAtoB);
+  Future<UasReply> _bridgeNotify(Dialog localDialog, SipRequest req) async {
+    final route = _peerOf(localDialog.id);
     if (route == null) {
       return UasReply.status(481, 'Call/Transaction Does Not Exist');
     }
@@ -1371,18 +1330,6 @@ final class B2bua {
       onError?.call(e, st);
       return UasReply.status(500, 'Server Internal Error');
     }
-  }
-
-  _BridgedCall? _takeBridgeByADialog(DialogId aId) {
-    final bridge = _confirmedByADialogId.remove(aId);
-    if (bridge != null) _confirmedByBDialogId.remove(bridge.bDialog.id);
-    return bridge;
-  }
-
-  _BridgedCall? _takeBridgeByBDialog(DialogId bId) {
-    final bridge = _confirmedByBDialogId.remove(bId);
-    if (bridge != null) _confirmedByADialogId.remove(bridge.aDialog.id);
-    return bridge;
   }
 
   // ---------------- in-dialog request senders ----------------
@@ -1535,38 +1482,58 @@ final class B2bua {
   static final NameAddr _defaultFrom = NameAddr.parse('<sip:b2bua@localhost>');
 }
 
-@immutable
-final class _BridgedCall {
-  const _BridgedCall({
-    required this.aDialog,
-    required this.bDialog,
-    required this.aDestination,
-    required this.bDestination,
-  });
+/// Which body-rewriter side a party occupies (its phases, and the media
+/// anchor's tag). A transferred-in party takes the side of the party it
+/// replaces.
+enum _Side { a, b }
 
-  final Dialog aDialog;
-  final Dialog bDialog;
-  final Endpoint aDestination;
-  final Endpoint bDestination;
-}
-
-@immutable
-final class _PeerRoute {
-  const _PeerRoute({
+/// One party of a bridged call: its dialog with the B2BUA and how to
+/// reach it.
+final class _End {
+  _End({
+    required this.dialog,
     required this.transport,
     required this.manager,
-    required this.dialog,
     required this.localContact,
     required this.destination,
-    required this.bridge,
+    required this.store,
+    required this.side,
   });
 
+  final Dialog dialog;
   final SipTransport transport;
   final TransactionManager manager;
-  final Dialog dialog;
   final NameAddr localContact;
   final Endpoint destination;
-  final _BridgedCall bridge;
+  final DialogStore store;
+  final _Side side;
+
+  /// The last session description this party sent (unrewritten).
+  Uint8List? lastBody;
+  String? lastContentType;
+
+  void remember(Uint8List body, String? contentType) {
+    if (body.isEmpty || contentType == null) return;
+    lastBody = body;
+    lastContentType = contentType;
+  }
+
+  /// The rewriter phase of an in-dialog body this party sent.
+  B2buaBodyPhase get sentPhase => side == _Side.a
+      ? B2buaBodyPhase.aReinviteToB
+      : B2buaBodyPhase.bReinviteToA;
+}
+
+/// An answered call: two parties, keyed by the original A-leg Call-ID.
+final class _BridgedCall {
+  _BridgedCall(this.aCallId, this.x, this.y);
+
+  final String aCallId;
+  _End x;
+  _End y;
+
+  _End endOf(DialogId id) => x.dialog.id == id ? x : y;
+  _End other(_End end) => identical(end, x) ? y : x;
 }
 
 /// B-leg attempts for one unanswered A-leg INVITE.
@@ -1595,22 +1562,31 @@ final class _PendingInvite {
 /// Per-INVITE state shared by the sequential and parallel ringers.
 final class _InviteJob {
   _InviteJob({
-    required this.ctx,
     required this.pending,
     required this.aCallId,
-    required this.aDestination,
     required this.body,
     required this.contentType,
     required this.isFork,
+    required this.provisional,
+    required this.answer,
   });
 
-  final UasInviteContext ctx;
   final _PendingInvite pending;
   final String aCallId;
-  final Endpoint aDestination;
   final Uint8List body;
   final String? contentType;
   final bool isFork;
+
+  /// Relays a B-leg provisional (180, 183) to whoever waits.
+  final void Function(int code, String reason) provisional;
+
+  /// Takes the winning 2xx; its reply ends the hunt.
+  final Future<UasReply> Function(
+    _InviteJob job,
+    UacInviteHandle handle,
+    SipResponse fin,
+  )
+  answer;
 
   /// Provisional codes already relayed to the A-leg (forks only).
   final Set<int> mirroredProvisionals = <int>{};
