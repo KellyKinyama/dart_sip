@@ -1,6 +1,7 @@
 /// RFC 3265 / 6665 SUBSCRIBE / NOTIFY event framework.
 library;
 
+export 'src/dialog_info.dart';
 export 'src/event_header.dart';
 export 'src/message_handler.dart';
 export 'src/notify_composer.dart';
