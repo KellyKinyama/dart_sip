@@ -1505,6 +1505,29 @@ void main() {
       await bT.close();
     });
 
+    test('a route puts its headers on the B-leg INVITE only', () async {
+      await start(
+        (_) => B2buaRoute(
+          destination: peer1,
+          requestUri: SipUri.parse('sip:bob@192.0.2.21:5060'),
+          to: NameAddr.parse('<sip:bob@b2bua.test>'),
+          headers: const [
+            MapEntry('P-Asserted-Identity', '<sip:100@b2bua.test>'),
+            MapEntry('Privacy', 'id'),
+          ],
+        ),
+      );
+      aT.receive(_aLegInvite());
+      await _pump();
+
+      final invite = bInvites().single;
+      expect(
+        invite.firstHeader('p-asserted-identity')!.value(),
+        '<sip:100@b2bua.test>',
+      );
+      expect(invite.firstHeader('privacy')!.value(), 'id');
+    });
+
     test('B2buaReject answers the A-leg with its status and headers', () async {
       await start(
         (_) => const B2buaReject(

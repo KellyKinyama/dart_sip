@@ -31,6 +31,7 @@ final class B2buaRoute extends B2buaRouteResult {
     required this.to,
     this.from,
     this.ringTimeout,
+    this.headers = const <MapEntry<String, String>>[],
   });
 
   /// Network endpoint the B-leg INVITE should be sent to.
@@ -54,6 +55,11 @@ final class B2buaRoute extends B2buaRouteResult {
   /// only this target, and the fork moves on. Falls back to
   /// [B2bua.ringTimeout] when used alone.
   final Duration? ringTimeout;
+
+  /// Extra headers for the B-leg INVITE, e.g. `P-Asserted-Identity` and
+  /// `Privacy` (RFC 3325). Nothing from the A-leg INVITE is copied, so a
+  /// caller's own identity headers never reach the callee unchecked.
+  final List<MapEntry<String, String>> headers;
 }
 
 /// Answer the A-leg INVITE with a final non-2xx response instead of
@@ -835,6 +841,7 @@ final class B2bua {
       to: target.to,
       body: job.body,
       contentType: job.contentType,
+      extraHeaders: target.headers,
     );
     final UacInviteHandle handle;
     try {

@@ -54,8 +54,7 @@ String _buildOkLike({
 
 void main() {
   group('B2bua — WS loopback integration', () {
-    test('INVITE / 200 / ACK / BYE end-to-end through B2BUA over WS',
-        () async {
+    test('INVITE / 200 / ACK / BYE end-to-end through B2BUA over WS', () async {
       final callerT = await _bindWs();
       final aT = await _bindWs();
       final bT = await _bindWs();
@@ -68,12 +67,14 @@ void main() {
         await calleeT.close();
       });
 
-      final aContact =
-          NameAddr.parse('<sip:b2bua@127.0.0.1:${aT.localEndpoint.port}'
-              ';transport=ws>');
-      final bContact =
-          NameAddr.parse('<sip:b2bua@127.0.0.1:${bT.localEndpoint.port}'
-              ';transport=ws>');
+      final aContact = NameAddr.parse(
+        '<sip:b2bua@127.0.0.1:${aT.localEndpoint.port}'
+        ';transport=ws>',
+      );
+      final bContact = NameAddr.parse(
+        '<sip:b2bua@127.0.0.1:${bT.localEndpoint.port}'
+        ';transport=ws>',
+      );
 
       final b2bua = B2bua(
         aTransport: aT,
@@ -103,26 +104,24 @@ void main() {
           case 'INVITE':
             calleeToTag = 'callee-ws-tag-1';
             await calleeT.send(
-              utf8.encode(_buildOkLike(
-                req: req,
-                status: 200,
-                reason: 'OK',
-                toTag: calleeToTag,
-                contact:
-                    '<sip:callee@127.0.0.1:${calleeT.localEndpoint.port}'
-                    ';transport=ws>',
-              )),
+              utf8.encode(
+                _buildOkLike(
+                  req: req,
+                  status: 200,
+                  reason: 'OK',
+                  toTag: calleeToTag,
+                  contact:
+                      '<sip:callee@127.0.0.1:${calleeT.localEndpoint.port}'
+                      ';transport=ws>',
+                ),
+              ),
               m.source,
             );
           case 'ACK':
             break;
           case 'BYE':
             await calleeT.send(
-              utf8.encode(_buildOkLike(
-                req: req,
-                status: 200,
-                reason: 'OK',
-              )),
+              utf8.encode(_buildOkLike(req: req, status: 200, reason: 'OK')),
               m.source,
             );
             calleeByeOk.complete();
@@ -208,8 +207,9 @@ void main() {
           'Content-Length: 0\r\n\r\n';
       await callerT.send(utf8.encode(bye), aT.localEndpoint);
 
-      final byeResp = await callerByeResp.future
-          .timeout(const Duration(seconds: 5));
+      final byeResp = await callerByeResp.future.timeout(
+        const Duration(seconds: 5),
+      );
       expect(byeResp.statusCode, 200);
 
       await calleeByeOk.future.timeout(const Duration(seconds: 5));
