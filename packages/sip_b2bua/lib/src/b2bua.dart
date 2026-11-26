@@ -253,6 +253,32 @@ final class B2buaTransferRequest {
 typedef B2buaReferFn =
     FutureOr<B2buaRouteResult?> Function(B2buaTransferRequest request);
 
+/// An attended transfer (Refer-To with `Replaces`): join the remaining
+/// party of [joinedCallId] into [aCallId] in place of the transferor.
+final class B2buaJoinRequest {
+  const B2buaJoinRequest({
+    required this.aCallId,
+    required this.fromCaller,
+    required this.joinedCallId,
+    required this.joinedFromCaller,
+    required this.refer,
+  });
+
+  final String aCallId;
+
+  /// The transferor is the party on [aCallId]'s caller side.
+  final bool fromCaller;
+  final String joinedCallId;
+
+  /// The dialog `Replaces` names is [joinedCallId]'s caller side.
+  final bool joinedFromCaller;
+  final SipRequest refer;
+}
+
+/// Whether the transferor of a [B2buaJoinRequest] is also the party
+/// `Replaces` names in the other call (refused with 403 otherwise).
+typedef B2buaJoinFn = FutureOr<bool> Function(B2buaJoinRequest request);
+
 enum B2buaEndReason {
   /// The INVITE got a final non-2xx response: a [B2buaReject], no route,
   /// or every B-leg failed. See [B2buaCallEnded.statusCode].
@@ -378,6 +404,7 @@ final class B2bua {
     this.noAnswerStatus = 480,
     this.noAnswerReason = 'Temporarily Unavailable',
     this.onRefer,
+    this.onJoin,
   }) : _aDialogStore = aDialogStore ?? InMemoryDialogStore(),
        _bDialogStore = bDialogStore ?? InMemoryDialogStore(),
        _scheduler = scheduler,
@@ -464,6 +491,12 @@ final class B2bua {
   /// remaining parties (attended transfer). When `null`, REFER is
   /// relayed to the other party unchanged.
   final B2buaReferFn? onRefer;
+
+  /// Authorises attended transfers. A party's URI can differ between
+  /// its calls (e.g. a callee addressed by number that calls out by user
+  /// name), so a PBX that knows its users should decide. When `null`,
+  /// both dialogs must have the same remote URI.
+  final B2buaJoinFn? onJoin;
 
   final DialogStore _aDialogStore;
   final DialogStore _bDialogStore;
@@ -1443,12 +1476,40 @@ final class B2bua {
     final replaces = _replacesOf(referTo);
     if (replaces != null) {
       final other = _bridges[replaces];
-      final otherTransferor = other?.endOf(replaces);
-      if (other == null ||
-          identical(other, bridge) ||
-          otherTransferor!.dialog.remoteUri.uri.toString() !=
-              transferor.dialog.remoteUri.uri.toString()) {
+      if (other == null || identical(other, bridge)) {
         return UasReply.status(481, 'Call/Transaction Does Not Exist');
+      }
+      final otherTransferor = other.endOf(replaces);
+      final bool allowed;
+      final join = onJoin;
+      if (join == null) {
+        allowed =
+            otherTransferor.dialog.remoteUri.uri.toString() ==
+            transferor.dialog.remoteUri.uri.toString();
+      } else {
+        try {
+          allowed = await join(
+            B2buaJoinRequest(
+              aCallId: bridge.aCallId,
+              fromCaller: transferor.side == _Side.a,
+              joinedCallId: other.aCallId,
+              joinedFromCaller: otherTransferor.side == _Side.a,
+              refer: req,
+            ),
+          );
+        } catch (e, st) {
+          onError?.call(e, st);
+          return UasReply.status(500, 'Server Internal Error');
+        }
+      }
+      if (!allowed) return UasReply.status(403, 'Forbidden');
+      // Either call may have moved on while the hook ran.
+      if (!identical(_bridges[localDialog.id], bridge) ||
+          !identical(_bridges[replaces], other)) {
+        return UasReply.status(481, 'Call/Transaction Does Not Exist');
+      }
+      if (bridge.transfer != null || other.transfer != null) {
+        return UasReply.status(491, 'Request Pending');
       }
       final transfer = _Transfer(transferor);
       bridge.transfer = transfer;
@@ -1479,6 +1540,12 @@ final class B2bua {
       case B2buaReject(:final statusCode, :final reasonPhrase):
         return UasReply.status(statusCode, reasonPhrase);
       case final B2buaRouteResult route:
+        if (!identical(_bridges[localDialog.id], bridge)) {
+          return UasReply.status(481, 'Call/Transaction Does Not Exist');
+        }
+        if (bridge.transfer != null) {
+          return UasReply.status(491, 'Request Pending');
+        }
         final transfer = _Transfer(transferor);
         bridge.transfer = transfer;
         // After the 202 has gone out.

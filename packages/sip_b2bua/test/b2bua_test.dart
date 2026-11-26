@@ -2147,6 +2147,9 @@ void main() {
       bT = _FakeTransport(localEndpoint: _bLocalEp, defaultPeer: _bPeerEp);
       events = [];
       lastRefer = null;
+    });
+
+    Future<void> startB2bua({B2buaJoinFn? onJoin}) async {
       b2bua = B2bua(
         aTransport: aT,
         bTransport: bT,
@@ -2175,10 +2178,11 @@ void main() {
                   to: NameAddr.parse('<sip:carol@b2bua.test>'),
                 );
         },
+        onJoin: onJoin,
       );
       b2bua.callEvents.listen(events.add);
       await b2bua.start();
-    });
+    }
 
     tearDown(() async {
       await b2bua.stop();
@@ -2188,7 +2192,8 @@ void main() {
 
     /// alice (A) calls bob (B), bob answers. Returns bob's INVITE and
     /// alice's 200.
-    Future<(SipRequest, SipResponse)> call() async {
+    Future<(SipRequest, SipResponse)> call({B2buaJoinFn? onJoin}) async {
+      await startB2bua(onJoin: onJoin);
       aT.receive(_aLegInvite(body: aliceSdp, contentType: 'application/sdp'));
       await _pump();
       final bInvite = sentRequests(bT, 'INVITE').single;
@@ -2351,39 +2356,50 @@ void main() {
       expect(sentRequests(bT, 'BYE'), isEmpty, reason: 'bob already left');
     });
 
+    /// bob's consultation call to carol (bob is call 2's A side), answered.
+    /// Returns carol's INVITE and the B2BUA's tag on bob's dialog.
+    Future<(SipRequest, String)> consultCarol() async {
+      // bob calls carol (consultation): bob is the A side of call 2.
+      aT.receive(
+        _aLegInvite(
+          callId: 'a-call-2',
+          branch: 'z9hG4bK-a-2',
+          from: '<sip:bob@b2bua.test>;tag=bob2',
+          body: bobSdp,
+          contentType: 'application/sdp',
+        ),
+        from: _bPeerEp,
+      );
+      await _pump();
+      final toCarol = sentRequests(bT, 'INVITE').last;
+      bT.receive(
+        _build200ForBLegInvite(
+          toCarol,
+          toTag: 'carol-tag',
+          contact: '<sip:carol@192.0.2.30:5060>',
+          body: carolSdp,
+          contentType: 'application/sdp',
+        ),
+        from: carolEp,
+      );
+      await _pump();
+      final bob2Ok = aT.sent
+          .map((m) => _parser.parse(m.bytes))
+          .whereType<SipResponse>()
+          .lastWhere((r) => r.statusCode == 200 && r.callId == 'a-call-2');
+      final pbxTag = bob2Ok.parseTo().tag!;
+      return (toCarol, pbxTag);
+    }
+
+    String replacesCall2(String pbxTag) =>
+        '<sip:carol@b2bua.test?Replaces=a-call-2%3Bto-tag%3D$pbxTag'
+        '%3Bfrom-tag%3Dbob2>';
+
     test(
       'attended transfer joins alice and carol, releases bob twice',
       () async {
         final (bInvite, aLeg200) = await call();
-        // bob calls carol (consultation): bob is the A side of call 2.
-        aT.receive(
-          _aLegInvite(
-            callId: 'a-call-2',
-            branch: 'z9hG4bK-a-2',
-            from: '<sip:bob@b2bua.test>;tag=bob2',
-            body: bobSdp,
-            contentType: 'application/sdp',
-          ),
-          from: _bPeerEp,
-        );
-        await _pump();
-        final toCarol = sentRequests(bT, 'INVITE').last;
-        bT.receive(
-          _build200ForBLegInvite(
-            toCarol,
-            toTag: 'carol-tag',
-            contact: '<sip:carol@192.0.2.30:5060>',
-            body: carolSdp,
-            contentType: 'application/sdp',
-          ),
-          from: carolEp,
-        );
-        await _pump();
-        final bob2Ok = aT.sent
-            .map((m) => _parser.parse(m.bytes))
-            .whereType<SipResponse>()
-            .lastWhere((r) => r.statusCode == 200 && r.callId == 'a-call-2');
-        final pbxTag = bob2Ok.parseTo().tag!;
+        final (toCarol, pbxTag) = await consultCarol();
 
         bobRefers(
           bInvite,
@@ -2431,6 +2447,40 @@ void main() {
         expect(sentRequests(bT, 'BYE').last.callId, toCarol.callId);
       },
     );
+
+    test('onJoin decides who may join calls', () async {
+      final joins = <B2buaJoinRequest>[];
+      var allow = false;
+      final (bInvite, _) = await call(
+        onJoin: (r) {
+          joins.add(r);
+          return allow;
+        },
+      );
+      final (_, pbxTag) = await consultCarol();
+
+      bobRefers(bInvite, replacesCall2(pbxTag));
+      await _pump();
+      expect(sentResponses(bT, 'REFER').single.statusCode, 403);
+      expect(joins.single.aCallId, 'a-call-1');
+      expect(joins.single.fromCaller, isFalse);
+      expect(joins.single.joinedCallId, 'a-call-2');
+      expect(joins.single.joinedFromCaller, isTrue);
+
+      allow = true;
+      bT.receive(
+        _bLegInDialogFromCallee(
+          'REFER',
+          bInvite,
+          calleeTag: 'bob-tag',
+          branch: 'z9hG4bK-refer-2',
+          cseq: 6,
+          extraHeaders: [MapEntry('Refer-To', replacesCall2(pbxTag))],
+        ),
+      );
+      await _pump();
+      expect(sentResponses(bT, 'REFER').last.statusCode, 202);
+    });
 
     test('Replaces naming someone else\'s call is refused', () async {
       final (bInvite, _) = await call();
