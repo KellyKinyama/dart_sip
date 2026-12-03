@@ -463,6 +463,8 @@ final class B2bua {
     this.noAnswerReason = 'Temporarily Unavailable',
     this.onRefer,
     this.onJoin,
+    this.contactFor,
+    this.allowFor,
   }) : _aDialogStore = aDialogStore ?? InMemoryDialogStore(),
        _bDialogStore = bDialogStore ?? InMemoryDialogStore(),
        _scheduler = scheduler,
@@ -484,6 +486,7 @@ final class B2bua {
     }
     aUac = TransactionalUacRunner(
       transport: aIngress,
+      contactFor: contactFor,
       localContact: aLocalContact,
       scheduler: _scheduler,
       timers: _timers,
@@ -492,6 +495,7 @@ final class B2bua {
     );
     bUac = TransactionalUacRunner(
       transport: bIngress,
+      contactFor: contactFor,
       localContact: bLocalContact,
       scheduler: _scheduler,
       timers: _timers,
@@ -500,6 +504,7 @@ final class B2bua {
     );
     aUas = TransactionalUasRunner(
       transport: aIngress,
+      contactFor: contactFor,
       dialogStore: _aDialogStore,
       localContact: aLocalContact,
       scheduler: _scheduler,
@@ -511,6 +516,7 @@ final class B2bua {
     );
     bUas = TransactionalUasRunner(
       transport: bIngress,
+      contactFor: contactFor,
       dialogStore: _bDialogStore,
       localContact: bLocalContact,
       scheduler: _scheduler,
@@ -530,6 +536,28 @@ final class B2bua {
   final SipTransport bTransport;
   final NameAddr aLocalContact;
   final NameAddr bLocalContact;
+
+  /// The Contact to give `peer` on either leg (requests, responses and
+  /// in-dialog requests), e.g. a host name with `transport=tls` toward
+  /// TLS peers that check it. [aLocalContact] / [bLocalContact] when
+  /// `null`.
+  final NameAddr Function(Endpoint peer)? contactFor;
+
+  /// The `Allow` header value for `peer`: sent in B-leg INVITEs, A-leg
+  /// 2xx answers and OPTIONS replies. Defaults to every method the
+  /// B2BUA handles ([defaultAllow]); leave REFER out for peers that
+  /// should transfer calls themselves.
+  final String Function(Endpoint peer)? allowFor;
+
+  /// Methods the B2BUA handles.
+  static const defaultAllow =
+      'INVITE, ACK, CANCEL, BYE, OPTIONS, REFER, NOTIFY, UPDATE';
+
+  String _allow(Endpoint peer) => allowFor?.call(peer) ?? defaultAllow;
+
+  NameAddr _contactTo(Endpoint peer, NameAddr fallback) =>
+      contactFor?.call(peer) ?? fallback;
+
   final B2buaRouteFn routeInvite;
   final NameAddr? b2buaFrom;
   final void Function(Object error, StackTrace stack)? onError;
@@ -742,7 +770,7 @@ final class B2bua {
     dialog: dialog,
     transport: aTransport,
     manager: aUas.manager,
-    localContact: aLocalContact,
+    localContact: _contactTo(destination, aLocalContact),
     destination: destination,
     store: _aDialogStore,
     side: _Side.a,
@@ -753,7 +781,7 @@ final class B2bua {
         dialog: dialog,
         transport: bTransport,
         manager: bUac.manager,
-        localContact: bLocalContact,
+        localContact: _contactTo(destination, bLocalContact),
         destination: destination,
         store: _bDialogStore,
         side: side,
@@ -928,7 +956,11 @@ final class B2bua {
       to: target.to,
       body: job.body,
       contentType: job.contentType,
-      extraHeaders: target.headers,
+      extraHeaders: [
+        ...target.headers,
+        if (!target.headers.any((h) => h.key.toLowerCase() == 'allow'))
+          MapEntry('Allow', _allow(target.destination)),
+      ],
     );
     final UacInviteHandle handle;
     try {
@@ -1156,7 +1188,11 @@ final class B2bua {
     _emitCallEvent(
       B2buaCallAnswered(job.aCallId, target: job.targetOf[handle]),
     );
-    return UasReply.ok(body: answerBody, contentType: ct);
+    return UasReply.ok(
+      body: answerBody,
+      contentType: ct,
+      extraHeaders: [MapEntry('Allow', _allow(aDestination))],
+    );
   }
 
   /// A forked target answered after another target won: ACK its 2xx
@@ -1174,7 +1210,7 @@ final class B2bua {
         transport: bTransport,
         manager: bUac.manager,
         dialog: dialog,
-        localContact: bLocalContact,
+        localContact: _contactTo(handle.ctx.destination, bLocalContact),
         destination: handle.ctx.destination,
         method: 'BYE',
       );
@@ -1258,12 +1294,9 @@ final class B2bua {
       return UasReply.status(
         200,
         'OK',
-        extraHeaders: const [
-          MapEntry(
-            'Allow',
-            'INVITE, ACK, CANCEL, BYE, OPTIONS, REFER, NOTIFY, UPDATE',
-          ),
-          MapEntry('Accept', 'application/sdp'),
+        extraHeaders: [
+          MapEntry('Allow', _allow(inbound.source)),
+          const MapEntry('Accept', 'application/sdp'),
         ],
       );
     }
@@ -1726,7 +1759,7 @@ final class B2bua {
       dialog: ctx.dialog,
       transport: aTransport,
       manager: aUas.manager,
-      localContact: aLocalContact,
+      localContact: _contactTo(inbound.source, aLocalContact),
       destination: inbound.source,
       store: _aDialogStore,
       side: _Side.b,
@@ -1807,7 +1840,7 @@ final class B2bua {
       dialog: ctx.dialog,
       transport: aTransport,
       manager: aUas.manager,
-      localContact: aLocalContact,
+      localContact: _contactTo(inbound.source, aLocalContact),
       destination: inbound.source,
       store: _aDialogStore,
       side: parked.freeSide,

@@ -63,6 +63,7 @@ final class TransactionalUacRunner implements UacRunnerOps {
   TransactionalUacRunner({
     required this.transport,
     required this.localContact,
+    this.contactFor,
     Scheduler scheduler = const SystemScheduler(),
     SipTimers timers = const SipTimers(),
     TransactionManager? transactionManager,
@@ -101,6 +102,11 @@ final class TransactionalUacRunner implements UacRunnerOps {
 
   final SipTransport transport;
   final NameAddr localContact;
+
+  /// Contact for INVITEs (and PRACKs) sent to `destination`, e.g. a host
+  /// name and `transport=tls` toward TLS peers; [localContact] when
+  /// `null` or when the request names its own.
+  final NameAddr Function(Endpoint destination)? contactFor;
   final TransactionManager manager;
   final DialogStore dialogStore;
   final Endpoint? _viaSentBy;
@@ -179,7 +185,7 @@ final class TransactionalUacRunner implements UacRunnerOps {
             to: req.to,
             callId: req.callId,
             cseq: req.cseq,
-            contact: localContact,
+            contact: contactFor?.call(destination) ?? localContact,
             body: req.body,
             contentType: req.contentType,
             maxForwards: req.maxForwards,
@@ -315,7 +321,7 @@ final class TransactionalUacRunner implements UacRunnerOps {
     final bytes = dialog.buildRequest(
       method: 'PRACK',
       via: via,
-      contact: localContact,
+      contact: contactFor?.call(handle.ctx.destination) ?? localContact,
       extraHeaders: <MapEntry<String, String>>[
         MapEntry('RAck', '$rseq ${handle.ctx.cseq} INVITE'),
       ],

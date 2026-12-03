@@ -1439,7 +1439,12 @@ void main() {
       ringTimeout: ringTimeout,
     );
 
-    Future<void> start(B2buaRouteFn route, {Duration? ringTimeout}) async {
+    Future<void> start(
+      B2buaRouteFn route, {
+      Duration? ringTimeout,
+      NameAddr Function(Endpoint peer)? contactFor,
+      String Function(Endpoint peer)? allowFor,
+    }) async {
       b2bua = B2bua(
         aTransport: aT,
         bTransport: bT,
@@ -1448,6 +1453,8 @@ void main() {
         routeInvite: route,
         scheduler: sched,
         ringTimeout: ringTimeout,
+        contactFor: contactFor,
+        allowFor: allowFor,
       );
       await b2bua!.start();
     }
@@ -1524,6 +1531,69 @@ void main() {
       expect(ok.statusCode, 200);
       expect(ok.firstHeader('allow')!.value(), contains('INVITE'));
       expect(bT.sent, isEmpty);
+    });
+
+    group('per-peer Contact and Allow', () {
+      final teams = Endpoint(
+        address: InternetAddress('192.0.2.50'),
+        port: 5061,
+        protocol: TransportProtocol.tls,
+      );
+      final fqdn = NameAddr.parse(
+        '<sip:sbc@sbc.example.com:5061;transport=tls>',
+      );
+      NameAddr? contactFor(Endpoint peer) =>
+          peer.protocol == TransportProtocol.tls ? fqdn : null;
+      String allowFor(Endpoint peer) => peer == teams
+          ? 'INVITE, ACK, CANCEL, BYE, OPTIONS'
+          : B2bua.defaultAllow;
+
+      test('the B-leg INVITE, its BYE and the A-leg 200 use them', () async {
+        await start(
+          (_) => B2buaRoute(
+            destination: teams,
+            requestUri: SipUri.parse('sip:+15550100@teams.test:5061'),
+            to: NameAddr.parse('<sip:+15550100@teams.test>'),
+          ),
+          contactFor: (p) => contactFor(p) ?? _bContact,
+          allowFor: allowFor,
+        );
+        aT.receive(_aLegInvite());
+        await _pump();
+
+        final invite = bInvites().single;
+        expect(invite.parseContacts().single.uri.host, 'sbc.example.com');
+        expect(invite.firstHeader('allow')!.value(), isNot(contains('REFER')));
+        respond(invite, 200, 'OK', 'teams-tag');
+        await _pump();
+
+        final ok = aFinals().single;
+        expect(ok.statusCode, 200);
+        expect(ok.firstHeader('allow')!.value(), contains('REFER'));
+        expect(ok.parseContacts().single.uri.host, isNot('sbc.example.com'));
+
+        unawaited(b2bua!.hangup(ok.callId!));
+        await _pump();
+        final bye = bRequestsFor(invite, 'BYE').single;
+        expect(bye.parseContacts().single.uri.host, 'sbc.example.com');
+      });
+
+      test('OPTIONS replies list the peer\'s methods', () async {
+        await start((_) => to(peer1), allowFor: (_) => 'INVITE, BYE');
+        aT.receive(
+          'OPTIONS sip:b2bua.test SIP/2.0\r\n'
+          'Via: SIP/2.0/TLS 192.0.2.99:5061;branch=z9hG4bK-opt-2\r\n'
+          'Max-Forwards: 70\r\n'
+          'From: <sip:sbc@sbc.test>;tag=sbc\r\n'
+          'To: <sip:b2bua.test>\r\n'
+          'Call-ID: opt-2\r\n'
+          'CSeq: 1 OPTIONS\r\n'
+          'Content-Length: 0\r\n\r\n',
+        );
+        await _pump();
+
+        expect(aFinals().single.firstHeader('allow')!.value(), 'INVITE, BYE');
+      });
     });
 
     test('a route puts its headers on the B-leg INVITE only', () async {
