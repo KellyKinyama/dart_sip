@@ -38,6 +38,20 @@ final class TransactionManager {
 
   final Map<TransactionKey, Transaction> _txs = <TransactionKey, Transaction>{};
 
+  /// [timers] for a transaction with [peer]: TCP, TLS, WS and WSS are
+  /// reliable, so retransmission timers (A, E, G) are off and D, I, J, K
+  /// are zero (RFC 3261 §17), whatever [timers] says. One manager can
+  /// then serve a multi-transport stack.
+  SipTimers timersFor(Endpoint peer) =>
+      timers.reliableTransport || peer.protocol == TransportProtocol.udp
+      ? timers
+      : SipTimers(
+          t1: timers.t1,
+          t2: timers.t2,
+          t4: timers.t4,
+          reliableTransport: true,
+        );
+
   /// Live snapshot of currently-tracked transactions.
   Iterable<Transaction> get transactions => _txs.values;
 
@@ -82,7 +96,7 @@ final class TransactionManager {
       send: send,
       request: request,
       requestBytes: requestBytes,
-      timers: timers,
+      timers: timersFor(destination),
       onTerminated: _remove,
     );
     _register(tx);
@@ -118,7 +132,7 @@ final class TransactionManager {
       scheduler: scheduler,
       send: send,
       requestBytes: requestBytes,
-      timers: timers,
+      timers: timersFor(destination),
       onTerminated: _remove,
     );
     _register(tx);
@@ -144,7 +158,7 @@ final class TransactionManager {
             scheduler: scheduler,
             send: send,
             request: request,
-            timers: timers,
+            timers: timersFor(source),
             onTerminated: _remove,
           )
         : NonInviteServerTransaction(
@@ -153,7 +167,7 @@ final class TransactionManager {
             scheduler: scheduler,
             send: send,
             request: request,
-            timers: timers,
+            timers: timersFor(source),
             onTerminated: _remove,
           );
     _register(tx);

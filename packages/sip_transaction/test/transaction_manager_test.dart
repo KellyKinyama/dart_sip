@@ -111,6 +111,39 @@ void main() {
       expect(mgr.activeCount, 0);
     });
 
+    test('TLS/TCP/WS transactions never retransmit, UDP ones do', () {
+      final tls = Endpoint(
+        address: testRemote.address,
+        port: 5061,
+        protocol: TransportProtocol.tls,
+      );
+      int sentTo(Endpoint ep) => sent.where((s) => s.$2 == ep).length;
+      void answer407(Endpoint from, String branch) {
+        final bytes = wire(buildInviteWire(branch: branch));
+        final invite = _parser.parse(bytes) as SipRequest;
+        final stx = mgr.createServerTransaction(invite, from);
+        final rsp = wire(
+          buildResponseWire(invite, status: 407, reason: 'Auth', toTag: 't'),
+        );
+        stx.sendResponse(_parser.parse(rsp) as SipResponse, rsp);
+      }
+
+      answer407(tls, 'z9hG4bKrel1');
+      answer407(testRemote, 'z9hG4bKrel2');
+      final tlsClient = wire(buildOptionsWire(branch: 'z9hG4bKrel3'));
+      mgr.startNonInviteClient(
+        request: _parser.parse(tlsClient) as SipRequest,
+        requestBytes: tlsClient,
+        destination: tls,
+      );
+      scheduler.advance(const Duration(seconds: 2));
+
+      expect(sentTo(tls), 2, reason: 'the 407 and the OPTIONS, once each');
+      expect(sentTo(testRemote), greaterThan(1), reason: 'Timer G on UDP');
+      expect(mgr.timersFor(tls).reliableTransport, isTrue);
+      expect(mgr.timersFor(testRemote).reliableTransport, isFalse);
+    });
+
     test('shutdown terminates all active transactions', () async {
       final i1 = wire(buildInviteWire(branch: 'z9hG4bKsh1'));
       final i2 = wire(buildOptionsWire(branch: 'z9hG4bKsh2'));
