@@ -381,7 +381,8 @@ enum B2buaBodyPhase {
   /// Initial INVITE body being forwarded from leg-A to leg-B.
   aOfferToB,
 
-  /// B-leg's 2xx INVITE response body, being returned to leg-A.
+  /// B-leg's 2xx INVITE response body, being returned to leg-A; also
+  /// the body of a B-leg 18x (early media, e.g. a 183 with SDP).
   bAnswerToA,
 
   /// An in-dialog body sent by leg-A toward leg-B: A's re-INVITE /
@@ -415,7 +416,10 @@ typedef B2buaBodyRewriter =
 /// Bridging implemented:
 ///   * A-leg INVITE → [routeInvite] → 100 Trying on A-leg → fresh
 ///     INVITE on the B-leg.
-///   * B-leg provisional (>100, <200) → mirrored status/reason on A.
+///   * B-leg provisional (>100, <200) → mirrored status/reason on A,
+///     with its body when it has one (early media: 183 + SDP, through
+///     [bodyRewriter] as [B2buaBodyPhase.bAnswerToA]). Provisionals reach
+///     A in order, before the 200.
 ///   * B-leg 2xx → end-to-end ACK on the B-leg, then 200 OK on the
 ///     A-leg with the B-leg's response body and Content-Type.
 ///   * B-leg non-2xx final → status/reason mirrored on the A-leg.
@@ -871,7 +875,8 @@ final class B2bua {
 
       final contentType = inviteReq.firstHeader('content-type')?.value().trim();
       final rawBody = inviteReq.bodyBytes();
-      final job = _InviteJob(
+      late final _InviteJob job;
+      job = _InviteJob(
         pending: pending,
         aCallId: aCallId,
         body: await _maybeRewrite(
@@ -882,11 +887,35 @@ final class B2bua {
         ),
         contentType: contentType,
         isFork: plan.isFork,
-        provisional: (code, reason) => ctx
-            .sendProvisional(UasReply.status(code, reason))
-            .catchError((Object e, StackTrace st) {
-              onError?.call(e, st);
-            }),
+        provisional: (code, reason, {body, contentType}) =>
+            job.provisionalsSent = job.provisionalsSent
+                .then((_) async {
+                  if (pending.stopped) return;
+                  final early = body == null
+                      ? null
+                      : await _maybeRewrite(
+                          body,
+                          contentType,
+                          aCallId,
+                          B2buaBodyPhase.bAnswerToA,
+                        );
+                  if (early != null) {
+                    job.earlyAnswer = (body!, contentType, early);
+                  }
+                  await ctx.sendProvisional(
+                    early == null
+                        ? UasReply.status(code, reason)
+                        : UasReply.status(
+                            code,
+                            reason,
+                            body: early,
+                            contentType: contentType,
+                          ),
+                  );
+                })
+                .catchError((Object e, StackTrace st) {
+                  onError?.call(e, st);
+                }),
         answer: (job, handle, fin) => _answer(
           job,
           handle,
@@ -976,9 +1005,19 @@ final class B2bua {
     handle.responses.listen((rsp) {
       final code = rsp.statusCode;
       if (code <= 100 || code >= 200) return;
-      // A ring group would otherwise relay one 180 per device.
-      if (job.isFork && !job.mirroredProvisionals.add(code)) return;
-      job.provisional(code, rsp.reasonPhrase);
+      final body = rsp.bodyBytes();
+      final early = body.isEmpty ? null : body;
+      // A ring group would otherwise relay one 180 per device. Early
+      // media is always relayed: the latest SDP is where media flows.
+      if (job.isFork && early == null && !job.mirroredProvisionals.add(code)) {
+        return;
+      }
+      job.provisional(
+        code,
+        rsp.reasonPhrase,
+        body: early,
+        contentType: rsp.firstHeader('content-type')?.value().trim(),
+      );
     });
 
     final targetTimeout = target.ringTimeout;
@@ -1168,23 +1207,33 @@ final class B2bua {
     } catch (e, st) {
       onError?.call(e, st);
     }
-    final ct = fin.firstHeader('content-type')?.value().trim();
+    // Early media goes out before the 200.
+    await job.provisionalsSent;
+    final early = job.earlyAnswer;
+    // A 200 without SDP repeats the answer the 183 carried.
+    final reuseEarly = fin.bodyBytes().isEmpty && early != null;
+    final bBody = reuseEarly ? early.$1 : fin.bodyBytes();
+    final ct = reuseEarly
+        ? early.$2
+        : fin.firstHeader('content-type')?.value().trim();
     final bDialog = handle.dialog;
     if (bDialog != null) {
       _bridge(
         _BridgedCall(
           job.aCallId,
           _aEnd(ctx.dialog, aDestination)..remember(aBody, aContentType),
-          _bEnd(bDialog, handle.ctx.destination)..remember(fin.bodyBytes(), ct),
+          _bEnd(bDialog, handle.ctx.destination)..remember(bBody, ct),
         ),
       );
     }
-    final answerBody = await _maybeRewrite(
-      fin.bodyBytes(),
-      ct,
-      job.aCallId,
-      B2buaBodyPhase.bAnswerToA,
-    );
+    final answerBody = reuseEarly
+        ? early.$3
+        : await _maybeRewrite(
+            bBody,
+            ct,
+            job.aCallId,
+            B2buaBodyPhase.bAnswerToA,
+          );
     _emitCallEvent(
       B2buaCallAnswered(job.aCallId, target: job.targetOf[handle]),
     );
@@ -1902,7 +1951,7 @@ final class B2bua {
       ),
       contentType: ct,
       isFork: true,
-      provisional: (_, __) {},
+      provisional: (_, __, {body, contentType}) {},
       answer: (job, handle, fin) async {
         try {
           await handle.ack();
@@ -2050,7 +2099,7 @@ final class B2bua {
       ),
       contentType: ct,
       isFork: true,
-      provisional: (code, reason) {
+      provisional: (code, reason, {body, contentType}) {
         if (code == 180 && transfer.ringing++ == 0) {
           unawaited(_notifyTransferor(transfer, '180 Ringing', done: false));
         }
@@ -2630,8 +2679,22 @@ final class _InviteJob {
   final String? contentType;
   final bool isFork;
 
-  /// Relays a B-leg provisional (180, 183) to whoever waits.
-  final void Function(int code, String reason) provisional;
+  /// Relays a B-leg provisional (180, 183) to whoever waits, with its
+  /// [body] when it has one (early media).
+  final void Function(
+    int code,
+    String reason, {
+    Uint8List? body,
+    String? contentType,
+  })
+  provisional;
+
+  /// Provisionals relayed so far, in order; the 200 waits for them.
+  Future<void> provisionalsSent = Future<void>.value();
+
+  /// The last early-media answer: B's body, its Content-Type, and the
+  /// rewritten body sent to A.
+  (Uint8List, String?, Uint8List)? earlyAnswer;
 
   /// Takes the winning 2xx; its reply ends the hunt.
   final Future<UasReply> Function(

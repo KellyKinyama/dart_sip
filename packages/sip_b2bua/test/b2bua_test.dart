@@ -133,6 +133,7 @@ String _buildNonFinalForBLegInvite(
   required int code,
   required String reason,
   String toTag = 'btag',
+  String body = '',
 }) {
   final viaLines = StringBuffer();
   for (final h in invite.headersOf('via')) {
@@ -148,7 +149,9 @@ String _buildNonFinalForBLegInvite(
       'To: $to;tag=$toTag\r\n'
       'Call-ID: $callId\r\n'
       'CSeq: $cseq\r\n'
-      'Content-Length: 0\r\n\r\n';
+      '${body.isEmpty ? '' : 'Contact: <sip:bob@192.0.2.20:5060>\r\n'
+                'Content-Type: application/sdp\r\n'}'
+      'Content-Length: ${utf8.encode(body).length}\r\n\r\n$body';
 }
 
 /// A 200 OK (with an optional SDP body) for an in-dialog request the
@@ -1444,6 +1447,7 @@ void main() {
       Duration? ringTimeout,
       NameAddr Function(Endpoint peer)? contactFor,
       String Function(Endpoint peer)? allowFor,
+      B2buaBodyRewriter? bodyRewriter,
     }) async {
       b2bua = B2bua(
         aTransport: aT,
@@ -1455,6 +1459,7 @@ void main() {
         ringTimeout: ringTimeout,
         contactFor: contactFor,
         allowFor: allowFor,
+        bodyRewriter: bodyRewriter,
       );
       await b2bua!.start();
     }
@@ -1532,6 +1537,65 @@ void main() {
       expect(ok.firstHeader('allow')!.value(), contains('INVITE'));
       expect(bT.sent, isEmpty);
     });
+
+    test(
+      'relays early media: a 183 with SDP, then the 200 repeats it',
+      () async {
+        final phases = <B2buaBodyPhase>[];
+        await start(
+          (_) => to(peer1),
+          bodyRewriter: (body, ct, callId, phase) async {
+            phases.add(phase);
+            return Uint8List.fromList(
+              utf8.encode(utf8.decode(body).replaceAll('192.0.2.21', 'relay')),
+            );
+          },
+        );
+        aT.receive(
+          _aLegInvite(
+            body: 'v=0\r\nc=IN IP4 192.0.2.10\r\n',
+            contentType: 'application/sdp',
+          ),
+        );
+        await _pump();
+        final invite = bInvites().single;
+
+        bT.receive(
+          _buildNonFinalForBLegInvite(invite, code: 180, reason: 'Ringing'),
+        );
+        bT.receive(
+          _buildNonFinalForBLegInvite(
+            invite,
+            code: 183,
+            reason: 'Session Progress',
+            body: 'v=0\r\nc=IN IP4 192.0.2.21\r\n',
+          ),
+        );
+        await _pump();
+        final early = aResponses((c) => c > 100 && c < 200);
+        expect(early.map((r) => r.statusCode), [180, 183]);
+        expect(early.first.bodyBytes(), isEmpty);
+        expect(utf8.decode(early.last.bodyBytes()), contains('c=IN IP4 relay'));
+        expect(
+          early.last.firstHeader('content-type')!.value(),
+          'application/sdp',
+        );
+
+        bT.receive(_build200ForBLegInvite(invite, toTag: 'btag'));
+        await _pump(8);
+        final ok = aFinals().single;
+        expect(ok.statusCode, 200);
+        expect(
+          utf8.decode(ok.bodyBytes()),
+          contains('c=IN IP4 relay'),
+          reason: 'the answer the 183 carried',
+        );
+        expect(phases, [
+          B2buaBodyPhase.aOfferToB,
+          B2buaBodyPhase.bAnswerToA,
+        ], reason: 'the early answer is not rewritten twice');
+      },
+    );
 
     group('per-peer Contact and Allow', () {
       final teams = Endpoint(
