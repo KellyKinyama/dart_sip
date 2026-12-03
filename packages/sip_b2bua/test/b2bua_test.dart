@@ -1506,6 +1506,26 @@ void main() {
       await bT.close();
     });
 
+    test('answers out-of-dialog OPTIONS with 200 and Allow', () async {
+      await start((_) => to(peer1));
+      aT.receive(
+        'OPTIONS sip:b2bua.test SIP/2.0\r\n'
+        'Via: SIP/2.0/TLS 192.0.2.99:5061;branch=z9hG4bK-opt-1\r\n'
+        'Max-Forwards: 70\r\n'
+        'From: <sip:sbc@sbc.test>;tag=sbc\r\n'
+        'To: <sip:b2bua.test>\r\n'
+        'Call-ID: opt-1\r\n'
+        'CSeq: 1 OPTIONS\r\n'
+        'Content-Length: 0\r\n\r\n',
+      );
+      await _pump();
+
+      final ok = aFinals().single;
+      expect(ok.statusCode, 200);
+      expect(ok.firstHeader('allow')!.value(), contains('INVITE'));
+      expect(bT.sent, isEmpty);
+    });
+
     test('a route puts its headers on the B-leg INVITE only', () async {
       await start(
         (_) => B2buaRoute(

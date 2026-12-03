@@ -1252,6 +1252,21 @@ final class B2bua {
 
   Future<UasReply> _onALegNonDialog(InboundSipMessage inbound) async {
     final req = inbound.message as SipRequest;
+    if (req.method == 'OPTIONS') {
+      // Keep-alive / capability probe (RFC 3261 §11), sent by SBCs and
+      // carriers to see whether the trunk is up.
+      return UasReply.status(
+        200,
+        'OK',
+        extraHeaders: const [
+          MapEntry(
+            'Allow',
+            'INVITE, ACK, CANCEL, BYE, OPTIONS, REFER, NOTIFY, UPDATE',
+          ),
+          MapEntry('Accept', 'application/sdp'),
+        ],
+      );
+    }
     if (req.method != 'CANCEL') {
       return UasReply.status(405, 'Method Not Allowed');
     }
