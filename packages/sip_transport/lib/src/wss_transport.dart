@@ -1,12 +1,14 @@
 import 'dart:io';
 
 import 'endpoint.dart';
+import 'guarded_http_server.dart';
 import 'tls_transport.dart' show BadCertificateCallback;
 import 'websocket_transport_base.dart';
 
 /// SIP-over-Secure-WebSocket transport (RFC 7118, scheme `wss://`).
 ///
-/// Listens with [SecureServerSocket] under an `HttpServer`. Outbound
+/// Listens with [SecureServerSocket] under an `HttpServer`
+/// ([bindGuardedHttpServer], which survives scanners that hang up). Outbound
 /// dials use a custom [HttpClient] so the optional [onBadCertificate]
 /// hook can authorize self-signed certificates in test / pinned-cert
 /// deployments.
@@ -34,7 +36,7 @@ final class WssSipTransport extends WebSocketSipTransportBase {
 
   @override
   Future<HttpServer> bindServer() =>
-      HttpServer.bindSecure(bindAddress, bindPort, serverContext);
+      bindGuardedHttpServer(bindAddress, bindPort, context: serverContext);
 
   @override
   Future<WebSocket> connectClient(Endpoint dest) {

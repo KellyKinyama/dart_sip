@@ -5,6 +5,7 @@ library;
 
 export 'src/demux.dart';
 export 'src/endpoint.dart';
+export 'src/guarded_http_server.dart';
 export 'src/inbound.dart';
 export 'src/multi_transport.dart';
 export 'src/stream_framer.dart';

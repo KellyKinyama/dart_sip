@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'endpoint.dart';
+import 'guarded_http_server.dart';
 import 'websocket_transport_base.dart';
 
 /// SIP-over-WebSocket transport (RFC 7118, scheme `ws://`).
@@ -21,5 +22,6 @@ final class WsSipTransport extends WebSocketSipTransportBase {
   String get urlScheme => 'ws';
 
   @override
-  Future<HttpServer> bindServer() => HttpServer.bind(bindAddress, bindPort);
+  Future<HttpServer> bindServer() =>
+      bindGuardedHttpServer(bindAddress, bindPort);
 }
