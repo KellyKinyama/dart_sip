@@ -216,7 +216,11 @@ final class TransactionalUasRunner {
           );
           return;
         }
+        // As in-dialog: retransmissions while the handler works are
+        // absorbed by the server tx.
+        _ensureServerTx(inbound, req);
         final reply = await handler(inbound);
+        if (reply is UasNoReply) _dropServerTx(req);
         await _replyOutOfDialog(inbound, reply);
     }
   }
@@ -240,6 +244,12 @@ final class TransactionalUasRunner {
       return;
     }
 
+    // The server tx exists before the handler runs (a B2BUA's may wait
+    // for the other leg longer than T1), so retransmissions that arrive
+    // meanwhile are absorbed (RFC 3261 §17.2.2) instead of looking like
+    // new requests with a stale CSeq.
+    _ensureServerTx(inbound, req);
+
     final cseq = req.parseCSeq().sequence;
     try {
       dialog.noteIncomingCSeq(cseq);
@@ -261,6 +271,7 @@ final class TransactionalUasRunner {
     final reply = handler == null
         ? UasReply.status(405, 'Method Not Allowed')
         : await handler(dialog, inbound);
+    if (reply is UasNoReply) _dropServerTx(req);
     await _replyViaServerTx(inbound, reply, dialog: dialog);
 
     if (method == 'BYE' && reply is UasStatusReply && reply.isSuccess) {
@@ -367,6 +378,14 @@ final class TransactionalUasRunner {
     final tx = manager.createServerTransaction(req, inbound.source);
     _wireServerTx(tx);
     return tx;
+  }
+
+  /// Ends the server tx [req] got before its handler answered
+  /// [UasReply.none]: nothing will be sent on it.
+  void _dropServerTx(SipRequest req) {
+    final key = TransactionKey.forRequest(req);
+    final tx = key == null ? null : manager[key];
+    if (tx is ServerTransaction) tx.terminate();
   }
 
   void _wireServerTx(ServerTransaction tx) {

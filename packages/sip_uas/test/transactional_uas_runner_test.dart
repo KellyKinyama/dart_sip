@@ -375,6 +375,63 @@ void main() {
       await r.stop();
       await t.close();
     });
+
+    test(
+      'a BYE retransmitted while its handler works is absorbed, not 500',
+      () async {
+        final t = _FakeTransport();
+        final sched = FakeScheduler();
+        final store = InMemoryDialogStore();
+        final bridged = Completer<UasReply>();
+        var calls = 0;
+        final r = _make(
+          t,
+          store: store,
+          sched: sched,
+          onInvite: (_, __) async => UasReply.status(200, 'OK'),
+          onInDialog: (d, inb) {
+            calls++;
+            return bridged.future;
+          },
+        );
+        await r.start();
+        t.receive(_invite());
+        await Future<void>.delayed(Duration.zero);
+        await Future<void>.delayed(Duration.zero);
+        t.receive(_ackTo2xx(callId: 'call-1', toTag: 'uas-tag'));
+        await Future<void>.delayed(Duration.zero);
+        final before = t.sent.length;
+        const bye =
+            'BYE sip:bob@127.0.0.1:5060 SIP/2.0\r\n'
+            'Via: SIP/2.0/UDP 192.0.2.10:5060;branch=z9hG4bK-bye\r\n'
+            'Max-Forwards: 70\r\n'
+            'From: "Alice" <sip:alice@atlanta.example>;tag=alice\r\n'
+            'To: "Bob" <sip:bob@127.0.0.1:5060>;tag=uas-tag\r\n'
+            'Call-ID: call-1\r\n'
+            'CSeq: 2 BYE\r\n'
+            'Content-Length: 0\r\n\r\n';
+        t.receive(bye);
+        await Future<void>.delayed(Duration.zero);
+        // Retransmitted (timer E) before the B2BUA-style handler answers.
+        t.receive(bye);
+        await Future<void>.delayed(Duration.zero);
+        await Future<void>.delayed(Duration.zero);
+        expect(t.sent.length, before, reason: 'nothing sent while working');
+
+        bridged.complete(UasReply.status(200, 'OK'));
+        await Future<void>.delayed(Duration.zero);
+        await Future<void>.delayed(Duration.zero);
+        expect(calls, 1);
+        expect(
+          [for (final s in t.sent.skip(before)) _parseResp(s.bytes).statusCode],
+          [200],
+        );
+        expect(store.all, isEmpty);
+        sched.drain();
+        await r.stop();
+        await t.close();
+      },
+    );
   });
 
   group('TransactionalUasRunner — reliable provisionals (RFC 3262)', () {
