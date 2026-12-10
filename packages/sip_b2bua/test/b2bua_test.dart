@@ -2994,6 +2994,163 @@ void main() {
       expect(events.whereType<B2buaCallTransferred>().single.target, isNotNull);
     });
 
+    group('originate (RFC 3725 flow I)', () {
+      B2buaRoute bob() => B2buaRoute(
+        destination: _bPeerEp,
+        requestUri: SipUri.parse('sip:bob@192.0.2.20'),
+        to: NameAddr.parse('<sip:bob@b2bua.test>'),
+      );
+      B2buaRoute carol() => B2buaRoute(
+        destination: carolEp,
+        requestUri: SipUri.parse('sip:carol@192.0.2.30'),
+        to: NameAddr.parse('<sip:carol@b2bua.test>'),
+      );
+
+      /// Starts an originate, bob answers with his offer; returns the call
+      /// and bob's INVITE.
+      Future<(B2buaOrigination, SipRequest)> bobAnswers({
+        B2buaRouteResult? second,
+      }) async {
+        await startB2bua();
+        final call = b2bua.originate(
+          first: bob(),
+          then: (answered) {
+            expect(answered?.requestUri.user, 'bob');
+            return second ?? carol();
+          },
+        );
+        await _pump();
+        expect(b2bua.pendingCallIds, [call.aCallId]);
+        final toBob = sentRequests(bT, 'INVITE').single;
+        expect(toBob.callId, call.aCallId);
+        expect(toBob.bodyBytes(), isEmpty, reason: 'no offer: bob makes it');
+        bT.receive(
+          _build200ForBLegInvite(
+            toBob,
+            toTag: 'bob-tag',
+            body: bobSdp,
+            contentType: 'application/sdp',
+          ),
+        );
+        await _pump();
+        expect(
+          events.whereType<B2buaOriginatorAnswered>().single.aCallId,
+          call.aCallId,
+        );
+        return (call, toBob);
+      }
+
+      List<SipRequest> acksTo(SipRequest invite) => [
+        for (final r in sentRequests(bT, 'ACK'))
+          if (r.callId == invite.callId) r,
+      ];
+
+      test('bob answers, carol gets his offer, bob her answer', () async {
+        final (call, toBob) = await bobAnswers();
+        final toCarol = sentRequests(bT, 'INVITE').last;
+        expect(toCarol.requestUri, 'sip:carol@192.0.2.30');
+        expect(utf8.decode(toCarol.bodyBytes()), bobSdp);
+        expect(acksTo(toBob), isEmpty, reason: 'ACK waits for the answer');
+
+        bT.receive(
+          _build200ForBLegInvite(
+            toCarol,
+            toTag: 'carol-tag',
+            contact: '<sip:carol@192.0.2.30:5060>',
+            body: carolSdp,
+            contentType: 'application/sdp',
+          ),
+          from: carolEp,
+        );
+        await _pump();
+        expect(await call.connected, isTrue);
+        final ack = acksTo(toBob).single;
+        expect(utf8.decode(ack.bodyBytes()), carolSdp);
+        expect(ack.firstHeader('content-type')!.value(), 'application/sdp');
+        expect(acksTo(toCarol), hasLength(1));
+        expect(b2bua.activeCallIds, [call.aCallId]);
+        expect(b2bua.pendingCallIds, isEmpty);
+        expect(events.whereType<B2buaCallAnswered>().single.target, isNotNull);
+
+        // bob hangs up: carol gets the BYE.
+        bT.receive(
+          _bLegInDialogFromCallee(
+            'BYE',
+            toBob,
+            calleeTag: 'bob-tag',
+            branch: 'z9hG4bK-bob-bye',
+            cseq: 2,
+          ),
+        );
+        await _pump();
+        expect(sentRequests(bT, 'BYE').single.callId, toCarol.callId);
+        expect(
+          events.whereType<B2buaCallEnded>().single.reason,
+          B2buaEndReason.callerHangup,
+        );
+      });
+
+      test('carol busy: bob gets an ACK refusing his offer, then BYE',
+          () async {
+        final (call, toBob) = await bobAnswers();
+        final toCarol = sentRequests(bT, 'INVITE').last;
+        bT.receive(
+          _buildNonFinalForBLegInvite(
+            toCarol,
+            code: 486,
+            reason: 'Busy Here',
+            toTag: 'carol-tag',
+          ),
+          from: carolEp,
+        );
+        await _pump();
+        expect(await call.connected, isFalse);
+        final refusal = utf8.decode(acksTo(toBob).single.bodyBytes());
+        expect(refusal, contains('m=audio 0 RTP/AVP 0'));
+        expect(sentRequests(bT, 'BYE').single.callId, toBob.callId);
+        final ended = events.whereType<B2buaCallEnded>().single;
+        expect(ended.reason, B2buaEndReason.rejected);
+        expect(ended.statusCode, 486);
+        expect(b2bua.activeCallIds, isEmpty);
+      });
+
+      test('a refused second target ends the call with its status',
+          () async {
+        final (call, toBob) = await bobAnswers(
+          second: const B2buaReject(403, 'Forbidden'),
+        );
+        expect(await call.connected, isFalse);
+        expect(acksTo(toBob), hasLength(1));
+        expect(sentRequests(bT, 'BYE').single.callId, toBob.callId);
+        expect(events.whereType<B2buaCallEnded>().single.statusCode, 403);
+      });
+
+      test('cancelPending while the first party rings', () async {
+        await startB2bua();
+        final call = b2bua.originate(first: bob(), then: (_) => carol());
+        await _pump();
+        final toBob = sentRequests(bT, 'INVITE').single;
+        expect(await b2bua.cancelPending(call.aCallId), isTrue);
+        await _pump();
+        expect(sentRequests(bT, 'CANCEL').single.callId, toBob.callId);
+        bT.receive(
+          _buildNonFinalForBLegInvite(
+            toBob,
+            code: 487,
+            reason: 'Request Terminated',
+            toTag: 'bob-tag',
+          ),
+        );
+        await _pump();
+        expect(await call.connected, isFalse);
+        expect(
+          events.whereType<B2buaCallEnded>().single.reason,
+          B2buaEndReason.cancelled,
+        );
+        expect(sentRequests(bT, 'INVITE'), hasLength(1), reason: 'no carol');
+      });
+    });
+
     test('Replaces naming someone else\'s call is refused', () async {
       final (bInvite, _) = await call();
 

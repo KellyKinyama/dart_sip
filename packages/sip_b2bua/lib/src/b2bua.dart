@@ -242,6 +242,34 @@ final class B2buaCallAnswered extends B2buaCallEvent {
       '${pickupCallId == null ? '' : ', picked up by $pickupCallId'})';
 }
 
+/// A call started with [B2bua.originate]: its first party answered and
+/// the second is being dialled. [B2buaCallAnswered] follows when the
+/// second answers; [B2buaCallEnded] if it doesn't.
+final class B2buaOriginatorAnswered extends B2buaCallEvent {
+  const B2buaOriginatorAnswered(super.aCallId, {this.target});
+
+  /// The route of the first party's device that answered.
+  final B2buaRoute? target;
+
+  @override
+  String toString() => 'B2buaOriginatorAnswered($aCallId)';
+}
+
+/// A call started by [B2bua.originate]: [aCallId] identifies it in
+/// [B2bua.callEvents], [B2bua.hangup] and [B2bua.cancelPending] from the
+/// start.
+final class B2buaOrigination {
+  B2buaOrigination._(this.aCallId);
+
+  /// The Call-ID of the first party's leg(s), which is the call's.
+  final String aCallId;
+  final Completer<bool> _done = Completer<bool>();
+
+  /// Completes `true` once both parties are connected, `false` when the
+  /// call failed, was cancelled or timed out first.
+  Future<bool> get connected => _done.future;
+}
+
 /// An answered call's party was parked ([B2buaPark]): it is on hold
 /// with nobody on the other side.
 final class B2buaCallParked extends B2buaCallEvent {
@@ -472,6 +500,7 @@ final class B2bua {
     String Function()? branchFactory,
     String Function()? callIdFactory,
   }) : _aDialogStore = aDialogStore ?? InMemoryDialogStore(),
+       _callId = callIdFactory ?? _randomCallId,
        _branchToken = branchFactory ?? _randomBranchToken,
        _bDialogStore = bDialogStore ?? InMemoryDialogStore(),
        _scheduler = scheduler,
@@ -567,6 +596,9 @@ final class B2bua {
   /// created them, e.g. by a prefix. Must be unique across space and
   /// time (RFC 3261 §8.1.1.7). Random 16-character tokens by default.
   final String Function() _branchToken;
+
+  /// Makes Call-IDs for calls the B2BUA starts itself ([originate]).
+  final String Function() _callId;
 
   /// Methods the B2BUA handles.
   static const defaultAllow =
@@ -1003,6 +1035,7 @@ final class B2bua {
       requestUri: target.requestUri,
       from: target.from ?? b2buaFrom ?? _defaultFrom,
       to: target.to,
+      callId: job.legCallId,
       body: job.body,
       contentType: job.contentType,
       extraHeaders: [
@@ -2021,6 +2054,260 @@ final class B2bua {
     return ok;
   }
 
+  /// The longest the second party of an [originate] may ring: the first
+  /// party re-sends its 200 for 64*T1 (32 s) waiting for the ACK that
+  /// carries the second party's answer, then gives up.
+  static const maxOriginateRing = Duration(seconds: 30);
+
+  /// Starts a call between two parties neither of which called
+  /// (third-party call control, RFC 3725 flow I; click-to-dial).
+  ///
+  /// Rings [first] (a route, fork or hunt) with an INVITE without SDP.
+  /// The device that answers puts its offer in the 200; the B2BUA emits
+  /// [B2buaOriginatorAnswered], asks [then] where to dial next (given the
+  /// route that answered), and sends the offer there. The second party's
+  /// answer goes back in the first party's ACK, and the call is bridged
+  /// as if the first party had called the second ([B2buaCallAnswered]):
+  /// the first party is on the caller's side for body rewriting.
+  ///
+  /// The second party rings for at most [maxOriginateRing] (its route's
+  /// timeout when shorter). If it doesn't answer, [then] returns `null`
+  /// (404) or a [B2buaReject], or the call is cancelled
+  /// ([cancelPending]), the first party gets an ACK refusing its offer
+  /// and a BYE, and [B2buaCallEnded] reports why. Picking up, retrieving
+  /// and parking are not valid targets.
+  B2buaOrigination originate({
+    required B2buaRouteResult first,
+    required FutureOr<B2buaRouteResult?> Function(B2buaRoute? answered) then,
+  }) {
+    final call = B2buaOrigination._(_callId());
+    final pending = _PendingInvite();
+    _pendingByACallId[call.aCallId] = pending;
+    unawaited(_originate(call, pending, first, then));
+    return call;
+  }
+
+  Future<void> _originate(
+    B2buaOrigination call,
+    _PendingInvite pending,
+    B2buaRouteResult first,
+    FutureOr<B2buaRouteResult?> Function(B2buaRoute? answered) then,
+  ) async {
+    final aCallId = call.aCallId;
+    var connected = false;
+    var status = 500;
+    try {
+      final plan = _planFor(first);
+      ScheduledTask? ringTimer;
+      final job = _InviteJob(
+        pending: pending,
+        aCallId: aCallId,
+        body: Uint8List(0),
+        contentType: null,
+        isFork: plan.isFork,
+        legCallId: aCallId,
+        provisional: (_, __, {body, contentType}) {},
+        answer: (job, handle, fin) {
+          // The first party's ring time is over once it answers.
+          ringTimer?.cancel();
+          return _originatorAnswered(job, handle, fin, then);
+        },
+      );
+      final timeout = plan.timeout;
+      ringTimer = timeout == null
+          ? null
+          : _scheduler.schedule(timeout, () {
+              pending.timedOut = true;
+              unawaited(pending.cancelAll(onError));
+            });
+      final UasReply reply;
+      try {
+        reply = await _hunt(job, plan.stages, staged: plan.staged);
+      } finally {
+        ringTimer?.cancel();
+      }
+      if (reply is UasStatusReply) {
+        connected = reply.isSuccess;
+        status = reply.code;
+      }
+    } catch (e, st) {
+      onError?.call(e, st);
+    } finally {
+      _pendingByACallId.remove(aCallId);
+    }
+    if (!connected) {
+      _emitCallEvent(
+        B2buaCallEnded(
+          aCallId,
+          reason: pending.cancelled
+              ? B2buaEndReason.cancelled
+              : pending.timedOut
+              ? B2buaEndReason.noAnswer
+              : B2buaEndReason.rejected,
+          statusCode: status,
+        ),
+      );
+    }
+    call._done.complete(connected);
+  }
+
+  /// The first party of an [originate] answered with its offer in
+  /// [fin]: dial the second with it and answer in the ACK.
+  Future<UasReply> _originatorAnswered(
+    _InviteJob job,
+    UacInviteHandle handle,
+    SipResponse fin,
+    FutureOr<B2buaRouteResult?> Function(B2buaRoute? answered) then,
+  ) async {
+    if (job.claimed) {
+      await _releaseLoser(handle);
+      return UasReply.status(487, 'Request Terminated');
+    }
+    job.claimed = true;
+    final aCallId = job.aCallId;
+    final pending = job.pending;
+    final offer = fin.bodyBytes();
+    final ct = fin.firstHeader('content-type')?.value().trim();
+    final dialog = handle.dialog;
+    final first = dialog == null
+        ? null
+        : (_bEnd(dialog, handle.ctx.destination, side: _Side.a)
+          ..remember(offer, ct));
+    var acked = false;
+
+    // The 2xx must be ACKed even when the call goes no further; with the
+    // offer in the 2xx, the ACK carries an answer refusing every stream.
+    Future<UasReply> fail(int code, String reason) async {
+      if (!acked) {
+        acked = true;
+        try {
+          await handle.ack(
+            body: _refuseOffer(offer, ct),
+            contentType: offer.isEmpty ? null : ct,
+          );
+        } catch (e, st) {
+          onError?.call(e, st);
+        }
+      }
+      // The outcome doesn't wait for the BYE's transaction (up to 32 s).
+      if (first != null) unawaited(_byeEnd(first));
+      return UasReply.status(code, reason);
+    }
+
+    if (first == null || offer.isEmpty || !_isSdp(ct)) {
+      return fail(488, 'Not Acceptable Here');
+    }
+    if (pending.stopped) return fail(487, 'Request Terminated');
+    _emitCallEvent(
+      B2buaOriginatorAnswered(aCallId, target: job.targetOf[handle]),
+    );
+    final B2buaRouteResult? second;
+    try {
+      second = await then(job.targetOf[handle]);
+    } catch (e, st) {
+      onError?.call(e, st);
+      return fail(500, 'Server Internal Error');
+    }
+    if (pending.stopped) return fail(487, 'Request Terminated');
+    switch (second) {
+      case null:
+        return fail(404, 'Not Found');
+      case B2buaReject(:final statusCode, :final reasonPhrase):
+        return fail(statusCode, reasonPhrase);
+      case B2buaPickup() || B2buaRetrieve() || B2buaPark():
+        onError?.call(
+          ArgumentError('$second is not an originate target'),
+          StackTrace.current,
+        );
+        return fail(500, 'Server Internal Error');
+      case B2buaRoute() || B2buaFork() || B2buaHunt():
+        break;
+    }
+    final plan = _planFor(second);
+    final job2 = _InviteJob(
+      pending: pending,
+      aCallId: aCallId,
+      body: await _maybeRewrite(offer, ct, aCallId, B2buaBodyPhase.aOfferToB),
+      contentType: ct,
+      isFork: plan.isFork,
+      provisional: (_, __, {body, contentType}) {},
+      answer: (job2, h2, fin2) async {
+        if (job2.claimed) {
+          await _releaseLoser(h2);
+          return UasReply.status(487, 'Request Terminated');
+        }
+        job2.claimed = true;
+        try {
+          await h2.ack();
+        } catch (e, st) {
+          onError?.call(e, st);
+        }
+        final bDialog = h2.dialog;
+        if (bDialog == null) return UasReply.status(500, 'Server Error');
+        final bBody = fin2.bodyBytes();
+        final bCt = fin2.firstHeader('content-type')?.value().trim();
+        final secondEnd = _bEnd(bDialog, h2.ctx.destination)
+          ..remember(bBody, bCt);
+        final answer = await _maybeRewrite(
+          bBody,
+          bCt,
+          aCallId,
+          B2buaBodyPhase.bAnswerToA,
+        );
+        acked = true;
+        try {
+          await handle.ack(body: answer, contentType: bCt);
+        } catch (e, st) {
+          onError?.call(e, st);
+          unawaited(Future.wait([_byeEnd(first), _byeEnd(secondEnd)]));
+          return UasReply.status(500, 'Server Internal Error');
+        }
+        _bridge(_BridgedCall(aCallId, first, secondEnd));
+        _emitCallEvent(
+          B2buaCallAnswered(aCallId, target: job2.targetOf[h2]),
+        );
+        return UasReply.ok();
+      },
+    );
+    final limit = plan.timeout == null || plan.timeout! > maxOriginateRing
+        ? maxOriginateRing
+        : plan.timeout!;
+    final timer = _scheduler.schedule(limit, () {
+      pending.timedOut = true;
+      unawaited(pending.cancelAll(onError));
+    });
+    final UasReply reply;
+    try {
+      reply = await _hunt(job2, plan.stages, staged: plan.staged);
+    } finally {
+      timer.cancel();
+    }
+    if (reply is UasStatusReply && reply.isSuccess) return reply;
+    final code = reply is UasStatusReply ? reply.code : 500;
+    final reason = reply is UasStatusReply ? reply.reason : 'Failed';
+    return fail(code, reason);
+  }
+
+  /// An SDP answer refusing every stream of [offer] (RFC 3264 §6: port
+  /// 0), for an offer in a 2xx that no one will answer.
+  static Uint8List _refuseOffer(Uint8List offer, String? contentType) {
+    if (offer.isEmpty || !_isSdp(contentType)) return Uint8List(0);
+    final lines = const LineSplitter().convert(
+      utf8.decode(offer, allowMalformed: true),
+    );
+    final out = [
+      for (final line in lines)
+        if (line.startsWith('m='))
+          line.replaceFirstMapped(
+            RegExp(r'^(m=\S+\s+)\d+'),
+            (m) => '${m[1]}0',
+          )
+        else if (line.isNotEmpty)
+          line,
+    ];
+    return Uint8List.fromList(utf8.encode('${out.join('\r\n')}\r\n'));
+  }
+
   /// In-dialog requests from a parked party: BYE ends the call; offers
   /// are refused (there is nobody to answer them).
   Future<UasReply> _onParkedRequest(_ParkedCall parked, SipRequest req) async {
@@ -2546,6 +2833,8 @@ final class B2bua {
   }
 
   static final NameAddr _defaultFrom = NameAddr.parse('<sip:b2bua@localhost>');
+
+  static String _randomCallId() => '${_randomBranchToken()}${_randomBranchToken()}';
 }
 
 /// Which body-rewriter side a party occupies (its phases, and the media
@@ -2691,9 +2980,14 @@ final class _InviteJob {
     required this.isFork,
     required this.provisional,
     required this.answer,
+    this.legCallId,
   });
 
   final _PendingInvite pending;
+
+  /// The Call-ID every leg uses (all devices of an originated call's
+  /// first party); a fresh one per leg when `null`.
+  final String? legCallId;
   final String aCallId;
   final Uint8List body;
   final String? contentType;
