@@ -1701,12 +1701,16 @@ void main() {
         protocol: TransportProtocol.udp,
       );
 
-      Future<SipRequest> ringBob({String? pickupBody}) async {
+      Future<SipRequest> ringBob({
+        String? pickupBody,
+        B2buaBodyRewriter? bodyRewriter,
+      }) async {
         final events = <B2buaCallEvent>[];
         await start(
           (inbound) => (inbound.message as SipRequest).callId == 'a-call-1'
               ? to(peer1)
               : const B2buaPickup('a-call-1'),
+          bodyRewriter: bodyRewriter,
         );
         b2bua!.callEvents.listen(events.add);
         aT.receive(
@@ -1773,6 +1777,38 @@ void main() {
             .single;
         expect(bye.callId, 'a-call-2', reason: "alice's BYE reaches carol");
       });
+
+      test(
+        "the rung phone's 487 doesn't beat a slow media rewrite",
+        () async {
+          // A media engine on another isolate (or an external rtpengine)
+          // answers after the CANCELled phone's 487 arrives.
+          final release = Completer<void>();
+          final bobInvite = await ringBob(
+            bodyRewriter: (body, ct, callId, phase) async {
+              if (phase == B2buaBodyPhase.bAnswerToA &&
+                  callId == 'a-call-1') {
+                await release.future;
+              }
+              return body;
+            },
+          );
+          expect(bRequestsFor(bobInvite, 'CANCEL'), hasLength(1));
+          respond(bobInvite, 487, 'Request Terminated', 'bob');
+          await _pump();
+          expect(
+            aFinals().where((r) => r.callId == 'a-call-1'),
+            isEmpty,
+            reason: 'the caller waits for the pickup, not the hunt',
+          );
+
+          release.complete();
+          await _pump();
+          expect(finalFor('a-call-1').statusCode, 200);
+          expect(finalFor('a-call-2').statusCode, 200);
+          expect(pickupEvents.whereType<B2buaCallEnded>(), isEmpty);
+        },
+      );
 
       test('a late answer from the rung phone is released', () async {
         final bobInvite = await ringBob();

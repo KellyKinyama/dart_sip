@@ -937,7 +937,12 @@ final class B2bua {
       }
 
       return await Future.any([
-        _hunt(job, plan.stages, staged: plan.staged),
+        // Once picked up, the hunt's own end (the rung phones' 487s to
+        // the CANCEL) must not answer the caller before the pickup does:
+        // the pickup's media rewrite may still be in flight.
+        _hunt(job, plan.stages, staged: plan.staged).then(
+          (reply) => job.pending.pickedUp ? job.pickedUp.future : reply,
+        ),
         job.pickedUp.future,
       ]);
     } finally {
