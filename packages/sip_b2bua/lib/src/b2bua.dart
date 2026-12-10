@@ -469,7 +469,10 @@ final class B2bua {
     this.onJoin,
     this.contactFor,
     this.allowFor,
+    String Function()? branchFactory,
+    String Function()? callIdFactory,
   }) : _aDialogStore = aDialogStore ?? InMemoryDialogStore(),
+       _branchToken = branchFactory ?? _randomBranchToken,
        _bDialogStore = bDialogStore ?? InMemoryDialogStore(),
        _scheduler = scheduler,
        _timers = timers {
@@ -491,6 +494,8 @@ final class B2bua {
     aUac = TransactionalUacRunner(
       transport: aIngress,
       contactFor: contactFor,
+      branchFactory: _branchToken,
+      callIdFactory: callIdFactory,
       localContact: aLocalContact,
       scheduler: _scheduler,
       timers: _timers,
@@ -500,6 +505,8 @@ final class B2bua {
     bUac = TransactionalUacRunner(
       transport: bIngress,
       contactFor: contactFor,
+      branchFactory: _branchToken,
+      callIdFactory: callIdFactory,
       localContact: bLocalContact,
       scheduler: _scheduler,
       timers: _timers,
@@ -552,6 +559,14 @@ final class B2bua {
   /// B2BUA handles ([defaultAllow]); leave REFER out for peers that
   /// should transfer calls themselves.
   final String Function(Endpoint peer)? allowFor;
+
+  /// Makes the part of every branch the B2BUA creates after the
+  /// `z9hG4bK` cookie (B-leg INVITEs, in-dialog requests, ACKs). With
+  /// [callIdFactory] it lets a dispatcher in front of several B2BUA
+  /// instances route responses and dialogs back to the instance that
+  /// created them, e.g. by a prefix. Must be unique across space and
+  /// time (RFC 3261 §8.1.1.7). Random 16-character tokens by default.
+  final String Function() _branchToken;
 
   /// Methods the B2BUA handles.
   static const defaultAllow =
@@ -2394,7 +2409,7 @@ final class B2bua {
       host: sentBy.address.address,
       port: sentBy.port,
       params: SipParams.fromEntries(<MapEntry<String, String?>>[
-        MapEntry('branch', '$_magicCookie${_freshBranchToken()}'),
+        MapEntry('branch', '$_magicCookie${_branchToken()}'),
       ]),
     );
   }
@@ -2522,7 +2537,7 @@ final class B2bua {
   static final Random _random = Random.secure();
 
   /// RFC 3261 §8.1.1.7: branches must be unique across space and time.
-  static String _freshBranchToken() {
+  static String _randomBranchToken() {
     const alphabet = '0123456789abcdefghijklmnopqrstuvwxyz';
     return String.fromCharCodes([
       for (var i = 0; i < 16; i++)

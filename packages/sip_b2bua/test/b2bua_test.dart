@@ -671,6 +671,50 @@ void main() {
       expect(await b2bua.hangup(aCallId), isFalse, reason: 'already ended');
     });
 
+    test('every branch and Call-ID it creates comes from its factories',
+        () async {
+      // A dispatcher in front of several B2BUAs routes by these tags.
+      var n = 0;
+      b2bua = B2bua(
+        aTransport: aT,
+        bTransport: bT,
+        aLocalContact: _aContact,
+        bLocalContact: _bContact,
+        branchFactory: () => 'w7-b${n++}',
+        callIdFactory: () => 'w7.c${n++}',
+        routeInvite: (_) async => B2buaRoute(
+          destination: _bPeerEp,
+          requestUri: SipUri.parse('sip:bob@192.0.2.20:5060'),
+          to: NameAddr.parse('<sip:bob@192.0.2.20:5060>'),
+        ),
+      );
+      await b2bua.start();
+      aT.receive(_aLegInvite());
+      await _pump();
+      final bInvite = _parser.parse(bT.sent.single.bytes) as SipRequest;
+      expect(bInvite.callId, startsWith('w7.c'));
+      expect(bInvite.parseVias().first.branch, startsWith('z9hG4bKw7-b'));
+      bT.receive(_build200ForBLegInvite(bInvite, toTag: 'bob-tag'));
+      await _pump();
+
+      final aCallId =
+          (_parser.parse(Uint8List.fromList(utf8.encode(_aLegInvite())))
+                  as SipRequest)
+              .callId!;
+      final before = (aT.sent.length, bT.sent.length);
+      unawaited(b2bua.hangup(aCallId));
+      await _pump();
+      final created = [
+        ...aT.sent.skip(before.$1),
+        ...bT.sent.skip(before.$2 - 1), // the B-leg ACK and BYE
+      ].map((m) => _parser.parse(m.bytes)).whereType<SipRequest>().toList();
+      expect(created.map((r) => r.method), containsAll(['ACK', 'BYE']));
+      for (final r in created) {
+        expect(r.parseVias().first.branch, startsWith('z9hG4bKw7-b'),
+            reason: '${r.method} ${r.callId}');
+      }
+    });
+
     test(
       'bridges A-leg CANCEL to B-leg before the INVITE is answered',
       () async {
