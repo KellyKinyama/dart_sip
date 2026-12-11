@@ -2994,6 +2994,125 @@ void main() {
       expect(events.whereType<B2buaCallTransferred>().single.target, isNotNull);
     });
 
+    group('redirect and park by the PBX (U-044)', () {
+      B2buaRoute carol() => B2buaRoute(
+        destination: carolEp,
+        requestUri: SipUri.parse('sip:carol@192.0.2.30'),
+        to: NameAddr.parse('<sip:carol@b2bua.test>'),
+      );
+
+      test('redirect: alice stays and talks to carol; bob is released '
+          'without NOTIFYs', () async {
+        final (bInvite, aLeg200) = await call();
+        final done = b2bua.redirect(
+          'a-call-1',
+          callerStays: true,
+          route: carol(),
+        );
+        await _pump();
+        final toCarol = sentRequests(bT, 'INVITE').last;
+        expect(toCarol.requestUri, 'sip:carol@192.0.2.30');
+        expect(utf8.decode(toCarol.bodyBytes()), contains('m=audio 4000'));
+        bT.receive(
+          _build200ForBLegInvite(
+            toCarol,
+            toTag: 'carol-tag',
+            contact: '<sip:carol@192.0.2.30:5060>',
+            body: carolSdp,
+            contentType: 'application/sdp',
+          ),
+          from: carolEp,
+        );
+        await _pump();
+        final reInvite = sentRequests(aT, 'INVITE').single;
+        expect(utf8.decode(reInvite.bodyBytes()), carolSdp);
+        aT.receive(_okFor(reInvite, body: aliceSdp));
+        await _pump();
+
+        expect(await done, isTrue);
+        expect(sentRequests(bT, 'NOTIFY'), isEmpty);
+        expect(sentRequests(bT, 'BYE').single.callId, bInvite.callId);
+        expect(
+          events.whereType<B2buaCallTransferred>().single.callerReplaced,
+          isFalse,
+        );
+        aT.receive(_aLegByeFor200(aLeg200, cseq: 9));
+        await _pump();
+        expect(sentRequests(bT, 'BYE').last.callId, toCarol.callId);
+      });
+
+      test('a failed redirect keeps the call', () async {
+        final (bInvite, aLeg200) = await call();
+        final done = b2bua.redirect(
+          'a-call-1',
+          callerStays: true,
+          route: carol(),
+        );
+        await _pump();
+        bT.receive(
+          _buildNonFinalForBLegInvite(
+            sentRequests(bT, 'INVITE').last,
+            code: 486,
+            reason: 'Busy Here',
+          ),
+          from: carolEp,
+        );
+        await _pump();
+        expect(await done, isFalse);
+        expect(sentRequests(bT, 'BYE'), isEmpty);
+        expect(sentRequests(bT, 'NOTIFY'), isEmpty);
+        aT.receive(_aLegByeFor200(aLeg200, cseq: 9));
+        await _pump();
+        expect(sentRequests(bT, 'BYE').single.callId, bInvite.callId);
+      });
+
+      test('redirect refuses unknown calls, rejects and a second one',
+          () async {
+        await call();
+        expect(
+          await b2bua.redirect('nope', callerStays: true, route: carol()),
+          isFalse,
+        );
+        expect(
+          await b2bua.redirect(
+            'a-call-1',
+            callerStays: true,
+            route: const B2buaReject(404, 'Not Found'),
+          ),
+          isFalse,
+        );
+        unawaited(
+          b2bua.redirect('a-call-1', callerStays: true, route: carol()),
+        );
+        await _pump();
+        expect(
+          await b2bua.redirect('a-call-1', callerStays: false, route: carol()),
+          isFalse,
+          reason: 'one transfer at a time',
+        );
+      });
+
+      test('park: alice waits alone, bob released without NOTIFYs',
+          () async {
+        final (bInvite, _) = await call();
+        final done = b2bua.park('a-call-1', parkCaller: true);
+        await _pump();
+        final hold = sentRequests(aT, 'INVITE').single;
+        expect(utf8.decode(hold.bodyBytes()), contains('a=inactive'));
+        aT.receive(
+          _okFor(hold, body: aliceSdp.replaceAll('a=recvonly', 'a=inactive')),
+        );
+        await _pump();
+        expect(await done, isTrue);
+        expect(sentRequests(bT, 'NOTIFY'), isEmpty);
+        expect(sentRequests(bT, 'BYE').single.callId, bInvite.callId);
+        expect(events.whereType<B2buaCallParked>().single.callerParked, isTrue);
+        expect(b2bua.parkedCallIds, ['a-call-1']);
+        expect(await b2bua.park('a-call-1', parkCaller: true), isFalse,
+            reason: 'not bridged any more');
+      });
+    });
+
     group('originate (RFC 3725 flow I)', () {
       B2buaRoute bob() => B2buaRoute(
         destination: _bPeerEp,

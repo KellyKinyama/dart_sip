@@ -1880,7 +1880,7 @@ final class B2bua {
 
   /// Puts [bridge]'s transferee on hold alone and releases the
   /// transferor.
-  Future<void> _park(_BridgedCall bridge, _Transfer transfer) async {
+  Future<bool> _park(_BridgedCall bridge, _Transfer transfer) async {
     final transferor = transfer.transferor;
     final transferee = bridge.other(transferor);
     unawaited(_notifyTransferor(transfer, '100 Trying', done: false));
@@ -1892,7 +1892,7 @@ final class B2bua {
       transferor.sentPhase,
     );
     final answer = await _reInvite(transferee, hold, ct);
-    if (!identical(bridge.transfer, transfer)) return; // transferee left
+    if (!identical(bridge.transfer, transfer)) return false; // transferee left
     bridge.transfer = null;
     if (answer == null) {
       await _notifyTransferor(
@@ -1900,7 +1900,7 @@ final class B2bua {
         '500 Server Internal Error',
         done: true,
       );
-      return;
+      return false;
     }
     _unbridge(bridge);
     final parked = _ParkedCall(bridge.aCallId, transferee, transferor.side);
@@ -1909,9 +1909,8 @@ final class B2bua {
     _emitCallEvent(
       B2buaCallParked(bridge.aCallId, callerParked: transferee.side == _Side.a),
     );
-    if (transfer.transferorGone) return;
-    await _notifyTransferor(transfer, '200 OK', done: true);
-    await _byeEnd(transferor);
+    await _releaseTransferor(transfer);
+    return true;
   }
 
   void _unpark(_ParkedCall parked) {
@@ -2052,6 +2051,66 @@ final class B2bua {
     final ok = result is UasStatusReply && result.isSuccess;
     if (!ok && identical(parked.ringBack, pending)) parked.ringBack = null;
     return ok;
+  }
+
+  /// Connects one party of answered call [aCallId] to [route] in place
+  /// of its peer: a blind transfer the PBX makes itself, with no REFER
+  /// and no NOTIFYs. The caller stays when [callerStays], else the
+  /// callee. The peer is released (BYE) once the new party answers; if
+  /// it doesn't, the call goes on as it was. [B2buaCallTransferred]
+  /// reports it as a transfer by the replaced party.
+  ///
+  /// `false` when there is no such answered call, a transfer is under
+  /// way, [route] is a [B2buaReject], or the new party didn't answer.
+  /// Pickups, retrieves and parks are not routes for it.
+  Future<bool> redirect(
+    String aCallId, {
+    required bool callerStays,
+    required B2buaRouteResult route,
+  }) async {
+    switch (route) {
+      case B2buaReject():
+        return false;
+      case B2buaPickup() || B2buaRetrieve() || B2buaPark():
+        onError?.call(
+          ArgumentError('$route is not a redirect target'),
+          StackTrace.current,
+        );
+        return false;
+      case B2buaRoute() || B2buaFork() || B2buaHunt():
+        break;
+    }
+    final transfer = _silentTransfer(aCallId, replaceCaller: !callerStays);
+    if (transfer == null) return false;
+    return _blindTransfer(transfer.$1, transfer.$2, _planFor(route));
+  }
+
+  /// Parks one party of answered call [aCallId] (the caller when
+  /// [parkCaller]): it is put on hold alone and its peer released, as if
+  /// the peer had transferred it to a park slot ([B2buaCallParked]).
+  /// `false` when there is no such answered call, a transfer is under
+  /// way, or the party refused the hold.
+  Future<bool> park(String aCallId, {required bool parkCaller}) async {
+    final transfer = _silentTransfer(aCallId, replaceCaller: !parkCaller);
+    if (transfer == null) return false;
+    return _park(transfer.$1, transfer.$2);
+  }
+
+  /// Starts a PBX-made transfer of [aCallId] whose transferor is the
+  /// caller's end when [replaceCaller], else the callee's.
+  (_BridgedCall, _Transfer)? _silentTransfer(
+    String aCallId, {
+    required bool replaceCaller,
+  }) {
+    final bridge = _bridges.values
+        .where((b) => b.aCallId == aCallId)
+        .firstOrNull;
+    if (bridge == null || bridge.transfer != null) return null;
+    final side = replaceCaller ? _Side.a : _Side.b;
+    final transferor = bridge.x.side == side ? bridge.x : bridge.y;
+    final transfer = _Transfer(transferor, silent: true);
+    bridge.transfer = transfer;
+    return (bridge, transfer);
   }
 
   /// The longest the second party of an [originate] may ring: the first
@@ -2387,7 +2446,7 @@ final class B2bua {
     );
   }
 
-  Future<void> _blindTransfer(
+  Future<bool> _blindTransfer(
     _BridgedCall bridge,
     _Transfer transfer,
     _Plan plan,
@@ -2427,9 +2486,9 @@ final class B2bua {
     } finally {
       timer?.cancel();
     }
-    if (result is UasStatusReply && result.isSuccess) return;
+    if (result is UasStatusReply && result.isSuccess) return true;
     // Failed: the original call goes on (unless someone left).
-    if (!identical(bridge.transfer, transfer)) return;
+    if (!identical(bridge.transfer, transfer)) return false;
     bridge.transfer = null;
     final code = result is UasStatusReply ? result.code : 500;
     await _notifyTransferor(transfer, '$code ${_reason(code)}', done: true);
@@ -2440,6 +2499,7 @@ final class B2bua {
       );
       await _byeEnd(transferee);
     }
+    return false;
   }
 
   /// The transfer target answered: re-INVITE the transferee towards it,
@@ -2625,6 +2685,11 @@ final class B2bua {
 
   Future<void> _releaseTransferor(_Transfer transfer) async {
     if (transfer.transferorGone) return;
+    if (transfer.silent) {
+      // Nobody waits on it: don't hold the outcome for its transaction.
+      unawaited(_byeEnd(transfer.transferor));
+      return;
+    }
     await _notifyTransferor(transfer, '200 OK', done: true);
     await _byeEnd(transfer.transferor);
   }
@@ -2635,7 +2700,7 @@ final class B2bua {
     String status, {
     required bool done,
   }) async {
-    if (transfer.transferorGone) return;
+    if (transfer.transferorGone || transfer.silent) return;
     final end = transfer.transferor;
     try {
       await _sendInDialogNonInvite(
@@ -2906,9 +2971,13 @@ final class _BridgedCall {
 }
 
 final class _Transfer {
-  _Transfer(this.transferor);
+  _Transfer(this.transferor, {this.silent = false});
 
   final _End transferor;
+
+  /// Made by the PBX ([B2bua.redirect], [B2bua.park]), not by a REFER:
+  /// the transferor gets no NOTIFYs.
+  final bool silent;
   final _PendingInvite pending = _PendingInvite();
 
   /// The transferor hung up before the transfer finished.
