@@ -136,11 +136,23 @@ abstract base class StreamSipTransportBase implements SipTransport {
   }
 
   void _onAccept(Socket socket) {
-    final remote = Endpoint(
-      address: socket.remoteAddress,
-      port: socket.remotePort,
-      protocol: protocol,
-    );
+    final Endpoint remote;
+    try {
+      remote = Endpoint(
+        address: socket.remoteAddress,
+        port: socket.remotePort,
+        protocol: protocol,
+      );
+    } on SocketException {
+      // The peer hung up while being accepted (scanners do): its address
+      // can no longer be read. Uncaught, this would end the process.
+      try {
+        socket.destroy();
+      } on Object {
+        // Already gone.
+      }
+      return;
+    }
     _attachSocket(remote, socket);
   }
 
@@ -154,7 +166,13 @@ abstract base class StreamSipTransportBase implements SipTransport {
     }
     final conn = await _connectionFor(destination);
     conn.touch();
-    conn.socket.add(bytes);
+    try {
+      conn.socket.add(bytes);
+    } on StateError catch (e) {
+      // The socket was closed meanwhile.
+      _dropConnection(conn);
+      throw TransportError('connection to $destination closed: $e');
+    }
   }
 
   Future<_StreamConn> _connectionFor(Endpoint dest) async {
@@ -180,6 +198,25 @@ abstract base class StreamSipTransportBase implements SipTransport {
     );
     _conns[key] = conn;
 
+    // Write errors (a peer that reset the connection after we sent) are
+    // reported only here; uncaught, they would end the process.
+    unawaited(
+      socket.done.then<void>(
+        (_) {},
+        onError: (Object e, StackTrace st) {
+          if (!conn.closed) {
+            _events?.add(
+              TransportParseError(
+                source: conn.remote,
+                error: e,
+                bytesReceived: 0,
+              ),
+            );
+          }
+          _dropConnection(conn);
+        },
+      ),
+    );
     conn.subscription = socket.listen(
       (chunk) => _onChunk(conn, chunk),
       onError: (Object e, StackTrace st) {
@@ -285,8 +322,8 @@ class _StreamConn {
     required this.socket,
     required this.remote,
     required int maxMessageBytes,
-  }) : framer = SipStreamFramer(maxMessageBytes: maxMessageBytes),
-       lastActivity = DateTime.now();
+  })  : framer = SipStreamFramer(maxMessageBytes: maxMessageBytes),
+        lastActivity = DateTime.now();
 
   final Socket socket;
   final Endpoint remote;
