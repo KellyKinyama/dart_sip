@@ -15,4 +15,7 @@ dependencies:
 
 dev_dependencies:
   lints: ^5.0.0
+  # The browser in test/interop/rtpengine_webrtc_test.dart.
+  pure_dart_webrtc:
+    path: ../../../dart-webrtc
   test: ^1.25.0

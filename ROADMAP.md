@@ -442,7 +442,10 @@ These come first. Feature phases ride on them.
   rtpengine_dart binary is absent at
   `../dart-webrtc/rtpengine_dart/bin/rtpengine_dart.dart`,
   spawns the real engine on a free loopback port, exercises
-  ping + offer/answer/delete cycle. T8 ratchet tightened — B2bua
+  ping + offer/answer/delete cycle. Since dart-webrtc's rtpengine_dart W3,
+  `rtpengine_webrtc_test` checks `MediaAnchor`'s defaults end to end:
+  a plain phone and a DTLS-SRTP browser (dart-webrtc's DTLS and SRTP
+  clients, a dev dependency) talk through the real engine. T8 ratchet tightened — B2bua
   branch-token timestamp now flows through an injected `Clock`
   (`SystemClock` default) and `sip_b2bua/lib/src/b2bua.dart` is
   off the `DateTime.now()` allowlist. 60 sip_media unit tests +
