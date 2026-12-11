@@ -62,23 +62,29 @@ void main() {
       expect(sent, hasLength(1));
     });
 
-    test('2xx terminates immediately (TU handles ACK)', () {
-      final ok =
-          _parser.parse(
-                wire(
-                  buildResponseWire(
-                    invite,
-                    status: 200,
-                    reason: 'OK',
-                    toTag: 'b',
-                  ),
-                ),
-              )
-              as SipResponse;
-      tx.sendResponse(
-        ok,
-        wire(buildResponseWire(invite, status: 200, reason: 'OK', toTag: 'b')),
+    test('2xx → Accepted: retransmitted INVITEs get the 2xx again, '
+        'until Timer L (RFC 6026)', () {
+      final okBytes = wire(
+        buildResponseWire(invite, status: 200, reason: 'OK', toTag: 'b'),
       );
+      tx.sendResponse(_parser.parse(okBytes) as SipResponse, okBytes);
+      expect(tx.state, TransactionState.accepted);
+      expect(sent, hasLength(1));
+
+      // The caller missed the 200 and retransmits its INVITE.
+      tx.receiveRequest(invite, wire(buildInviteWire(branch: 'z9hG4bKis1')));
+      expect(sent, hasLength(2));
+      expect(sent.last, okBytes);
+      expect(events.whereType<RequestRetransmissionEvent>(), hasLength(1));
+      // The TU's own 2xx retransmission goes out; a late 4xx doesn't.
+      tx.sendResponse(_parser.parse(okBytes) as SipResponse, okBytes);
+      final busy = wire(
+        buildResponseWire(invite, status: 486, reason: 'Busy', toTag: 'b'),
+      );
+      tx.sendResponse(_parser.parse(busy) as SipResponse, busy);
+      expect(sent, hasLength(3));
+
+      scheduler.advance(_timers.sixtyFourT1);
       expect(tx.state, TransactionState.terminated);
     });
 

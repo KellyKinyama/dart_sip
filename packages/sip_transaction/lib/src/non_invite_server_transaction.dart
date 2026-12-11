@@ -63,6 +63,7 @@ final class NonInviteServerTransaction extends TxBase
       case TransactionState.terminated:
       case TransactionState.calling:
       case TransactionState.confirmed:
+      case TransactionState.accepted:
         break;
     }
   }

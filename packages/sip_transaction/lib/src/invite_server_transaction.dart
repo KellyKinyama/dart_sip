@@ -6,7 +6,8 @@ import 'timers.dart';
 import 'transaction.dart';
 import 'tx_base.dart';
 
-/// INVITE server transaction FSM (RFC 3261 §17.2.1).
+/// INVITE server transaction FSM (RFC 3261 §17.2.1, with RFC 6026's
+/// Accepted state after a 2xx).
 final class InviteServerTransaction extends TxBase
     implements ServerTransaction {
   InviteServerTransaction({
@@ -36,6 +37,14 @@ final class InviteServerTransaction extends TxBase
   void sendResponse(SipResponse response, Uint8List bytes) {
     if (protectedState == TransactionState.terminated) return;
     final code = response.statusCode;
+    if (protectedState == TransactionState.accepted) {
+      // RFC 6026 §7.1: the TU's 2xx retransmissions go out; nothing else.
+      if (code >= 200 && code < 300) {
+        _lastResponseBytes = bytes;
+        trySend(bytes, remote);
+      }
+      return;
+    }
     _lastResponseBytes = bytes;
     _lastResponseCode = code;
     trySend(bytes, remote);
@@ -44,8 +53,10 @@ final class InviteServerTransaction extends TxBase
       // Stay in Proceeding (or move from Proceeding to Proceeding — same).
       protectedState = TransactionState.proceeding;
     } else if (code < 300) {
-      // 2xx: per §17.1.1.2 the transaction terminates; TU handles ACK.
-      terminate();
+      // 2xx: Accepted (RFC 6026 §7.1) until Timer L. The ACK to a 2xx is
+      // a transaction of its own; the TU handles it.
+      protectedState = TransactionState.accepted;
+      arm(_timers.sixtyFourT1, terminate);
     } else {
       // 300-699: → Completed, arm Timer G (unreliable only) and Timer H.
       protectedState = TransactionState.completed;
@@ -107,6 +118,14 @@ final class InviteServerTransaction extends TxBase
       case TransactionState.confirmed:
         // Absorb additional ACKs / retransmissions.
         if (!isAck) emit(RequestRetransmissionEvent(this));
+      case TransactionState.accepted:
+        // A retransmitted INVITE (its sender missed the 2xx): absorbed
+        // and answered with the 2xx again; a stray ACK with the INVITE's
+        // branch is absorbed too.
+        if (isAck) return;
+        emit(RequestRetransmissionEvent(this));
+        final last = _lastResponseBytes;
+        if (last != null) trySend(last, remote);
       case TransactionState.terminated:
       case TransactionState.calling:
       case TransactionState.trying:

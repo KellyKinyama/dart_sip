@@ -94,6 +94,7 @@ final class InviteClientTransaction extends TxBase
       case TransactionState.terminated:
       case TransactionState.trying:
       case TransactionState.confirmed:
+      case TransactionState.accepted:
         // Not applicable.
         break;
     }

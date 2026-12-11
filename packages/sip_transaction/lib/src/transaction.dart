@@ -26,6 +26,11 @@ enum TransactionState {
   /// for Timer I to mop up retransmitted ACKs.
   confirmed,
 
+  /// INVITE server only (RFC 6026 §7.1): a 2xx was sent; retransmitted
+  /// INVITEs are absorbed (the 2xx re-sent) until Timer L, instead of
+  /// reaching the TU as new requests.
+  accepted,
+
   /// Removed from the manager.
   terminated,
 }

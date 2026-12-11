@@ -124,18 +124,19 @@ TransactionalUasRunner _make(
   UasAckHandler? onAck,
   UasNonDialogHandler? onNonDialog,
   String localTag = 'uas-tag',
-}) => TransactionalUasRunner(
-  transport: t,
-  dialogStore: store,
-  localContact: _localContact,
-  scheduler: sched,
-  timers: _testTimers,
-  localTagGenerator: () => localTag,
-  onInvite: onInvite,
-  onInDialogRequest: onInDialog,
-  onAck: onAck,
-  onNonDialogRequest: onNonDialog,
-);
+}) =>
+    TransactionalUasRunner(
+      transport: t,
+      dialogStore: store,
+      localContact: _localContact,
+      scheduler: sched,
+      timers: _testTimers,
+      localTagGenerator: () => localTag,
+      onInvite: onInvite,
+      onInDialogRequest: onInDialog,
+      onAck: onAck,
+      onNonDialogRequest: onNonDialog,
+    );
 
 void main() {
   group('TransactionalUasRunner — non-INVITE', () {
@@ -212,17 +213,22 @@ void main() {
 
   group('TransactionalUasRunner — INVITE', () {
     test(
-      'INVITE → 200; server tx terminates on 2xx; 2xx ACK dispatched',
+      'INVITE → 200; retransmitted INVITE absorbed (RFC 6026); 2xx ACK '
+      'dispatched',
       () async {
         final t = _FakeTransport();
         final sched = FakeScheduler();
         final store = InMemoryDialogStore();
         Dialog? ackDialog;
+        var invites = 0;
         final r = _make(
           t,
           store: store,
           sched: sched,
-          onInvite: (_, __) async => UasReply.status(200, 'OK'),
+          onInvite: (_, __) async {
+            invites++;
+            return UasReply.status(200, 'OK');
+          },
           onAck: (d, _) {
             ackDialog = d;
           },
@@ -232,8 +238,17 @@ void main() {
         await Future<void>.delayed(Duration.zero);
         await Future<void>.delayed(Duration.zero);
         expect(_parseResp(t.sent.single.bytes).statusCode, 200);
-        // §17.1.1.2 — INVITE server tx terminates on 2xx.
-        expect(r.activeServerTxCount, 0);
+        // RFC 6026 §7.1: Accepted, not terminated, after the 2xx.
+        expect(r.activeServerTxCount, 1);
+
+        // The caller missed the 200 and retransmits: it gets the 200
+        // again, and the handler doesn't see a second call.
+        t.receive(_invite());
+        await Future<void>.delayed(Duration.zero);
+        await Future<void>.delayed(Duration.zero);
+        expect(invites, 1);
+        expect(t.sent, hasLength(2));
+        expect(_parseResp(t.sent.last.bytes).statusCode, 200);
 
         // End-to-end 2xx ACK arrives with a fresh branch.
         t.receive(_ackTo2xx(callId: 'call-1', toTag: 'uas-tag'));
@@ -241,6 +256,10 @@ void main() {
         await Future<void>.delayed(Duration.zero);
         expect(ackDialog, isNotNull);
         expect(ackDialog!.state, DialogState.confirmed);
+        // Timer L (64*T1) ends the transaction.
+        sched.advance(const Duration(seconds: 32));
+        await Future<void>.delayed(Duration.zero);
+        expect(r.activeServerTxCount, 0);
         sched.drain();
         await r.stop();
         await t.close();
@@ -401,8 +420,7 @@ void main() {
         t.receive(_ackTo2xx(callId: 'call-1', toTag: 'uas-tag'));
         await Future<void>.delayed(Duration.zero);
         final before = t.sent.length;
-        const bye =
-            'BYE sip:bob@127.0.0.1:5060 SIP/2.0\r\n'
+        const bye = 'BYE sip:bob@127.0.0.1:5060 SIP/2.0\r\n'
             'Via: SIP/2.0/UDP 192.0.2.10:5060;branch=z9hG4bK-bye\r\n'
             'Max-Forwards: 70\r\n'
             'From: "Alice" <sip:alice@atlanta.example>;tag=alice\r\n'
@@ -492,15 +510,11 @@ void main() {
         await Future<void>.delayed(Duration.zero);
 
         // PRACK ACK'd with 200 and INVITE handler completed with 200.
-        final prackOk = t.sent
-            .map((s) => _parseResp(s.bytes))
-            .firstWhere(
+        final prackOk = t.sent.map((s) => _parseResp(s.bytes)).firstWhere(
               (m) => m.statusCode == 200 && m.parseCSeq().method == 'PRACK',
             );
         expect(prackOk.statusCode, 200);
-        final inviteOk = t.sent
-            .map((s) => _parseResp(s.bytes))
-            .firstWhere(
+        final inviteOk = t.sent.map((s) => _parseResp(s.bytes)).firstWhere(
               (m) => m.statusCode == 200 && m.parseCSeq().method == 'INVITE',
             );
         expect(inviteOk.statusCode, 200);

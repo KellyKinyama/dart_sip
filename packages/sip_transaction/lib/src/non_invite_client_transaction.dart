@@ -85,6 +85,7 @@ final class NonInviteClientTransaction extends TxBase
       case TransactionState.terminated:
       case TransactionState.calling:
       case TransactionState.confirmed:
+      case TransactionState.accepted:
         // Absorbed retransmissions / not applicable.
         break;
     }
