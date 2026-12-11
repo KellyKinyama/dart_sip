@@ -131,8 +131,11 @@ void main() {
         expect(toBrowser, contains('a=ice-lite'));
         expect(toBrowser, contains('a=rtcp-mux'));
 
-        // The browser answers as the DTLS client (no ICE here: the
-        // anchor latches on its first packet; ICE is tested in W1).
+        // The browser answers as the DTLS client, with its certificate's
+        // fingerprint (no ICE here: the anchor latches on its first
+        // packet; ICE is tested in W1).
+        final browserPort = _portOf(toBrowser);
+        final dtls = DtlsClient(_lo, browserPort);
         final toPhone = utf8.decode(
           await anchor.anchorAnswer(
             callId: callId,
@@ -143,7 +146,7 @@ void main() {
               'a=group:BUNDLE 0\r\n'
               'm=audio 9 UDP/TLS/RTP/SAVPF 0\r\nc=IN IP4 0.0.0.0\r\n'
               'a=mid:0\r\na=setup:active\r\na=rtcp-mux\r\n'
-              'a=fingerprint:sha-256 ${List.filled(32, 'AB').join(':')}\r\n'
+              'a=fingerprint:${dtls.fingerprint}\r\n'
               'a=rtpmap:0 PCMU/8000\r\n',
             ),
           ),
@@ -161,8 +164,6 @@ void main() {
           expect(toPhone, isNot(contains('a=$a')), reason: a);
         }
 
-        final browserPort = _portOf(toBrowser);
-        final dtls = DtlsClient(_lo, browserPort);
         await dtls.connect().timeout(const Duration(seconds: 20));
         final srtp = SRTPClient.wrap(
           socket: dtls.socket,
