@@ -8,8 +8,9 @@ import 'dart:io';
 import 'package:sip_media/sip_media.dart';
 import 'package:test/test.dart';
 
-const _binaryPath =
-    r'C:\www\cpp\rtpengine\dart\rtpengine_dart\bin\rtpengine_dart.dart';
+/// rtpengine_dart lives in the sibling dart-webrtc repository.
+final _packageDir = Directory('../../../dart-webrtc/rtpengine_dart').absolute;
+final _binaryPath = '${_packageDir.path}/bin/rtpengine_dart.dart';
 
 /// Reserve a free TCP port by binding ephemerally, then releasing.
 /// There's a TOCTOU race against the server bind, but for a local
@@ -27,10 +28,10 @@ Future<(Process, Uri)> _spawnEngine() async {
   final port = await _freePort();
   final proc = await Process.start('dart', [
     'run',
-    _binaryPath,
+    'bin/rtpengine_dart.dart',
     '--listen=127.0.0.1:$port',
     '--log-level=WARNING',
-  ], workingDirectory: r'C:\www\cpp\rtpengine\dart\rtpengine_dart');
+  ], workingDirectory: _packageDir.path);
   // Drain stdout/stderr so the process doesn't block on a full pipe.
   unawaited(proc.stdout.transform(utf8.decoder).drain<void>());
   unawaited(proc.stderr.transform(utf8.decoder).drain<void>());

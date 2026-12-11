@@ -390,8 +390,9 @@ These come first. Feature phases ride on them.
   (needs shared `CidrRange` extraction from `sip_route`), per-tenant
   rule reload via control-plane RPC._
 - [x] **P25. NAT + media-relay control (`sip_media`)** — REST
-  client for `rtpengine_dart` (the Dart-native rewrite of rtpengine
-  living at `../rtpengine/dart/rtpengine_dart`). WebRTC-first: the
+  client for `rtpengine_dart` (the Dart-native rewrite of rtpengine,
+  now in the dart-webrtc repository at
+  `../dart-webrtc/rtpengine_dart`). WebRTC-first: the
   engine owns ICE-lite + DTLS-SRTP + SDP rewrite; this package is
   pure control-plane. _Leg 1 (shipped):_ `packages/sip_media/`
   (17th workspace package). `RtpengineTransport` abstraction with
@@ -439,7 +440,7 @@ These come first. Feature phases ride on them.
   routed to `onError`. (e) Interop test scaffold under
   `test/interop/` tagged `interop`, auto-skips when the
   rtpengine_dart binary is absent at
-  `C:\www\cpp\rtpengine\dart\rtpengine_dart\bin\rtpengine_dart.dart`,
+  `../dart-webrtc/rtpengine_dart/bin/rtpengine_dart.dart`,
   spawns the real engine on a free loopback port, exercises
   ping + offer/answer/delete cycle. T8 ratchet tightened — B2bua
   branch-token timestamp now flows through an injected `Clock`
