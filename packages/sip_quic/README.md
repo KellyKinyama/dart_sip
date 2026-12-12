@@ -15,7 +15,9 @@ own clients and servers:
 | Streams | **one bidirectional stream per transaction**: a request opens a stream from its sender, and its responses come back on it |
 | Framing | as SIP over TCP (RFC 3261 §18.3): `Content-Length` |
 | Stream ends | a non-INVITE request goes with FIN; an INVITE's sender ends its side after the final response (on a 2xx at once, since the ACK of a 2xx is its own transaction on a new stream; on a non-2xx after sending the ACK on the INVITE's stream); the responder ends its side with the final response; an ACK opens a stream and ends it |
-| Keep-alive | the side that opened the connection sends a CRLF-only stream every 25 s; QUIC idle timeout 5 minutes |
+| Keep-alive | the side that opened the connection sends a QUIC PING every 25 s; QUIC idle timeout 5 minutes |
+| Migration | packets are matched to connections by connection ID: a client whose address changes keeps its connection (RFC 9000 §9, below) |
+| Certificates | a dialled peer's chain is validated against `trustStore`, or the OS roots (`loadSystemTrustStore`), and its name against `serverNameFor` |
 | DNS (not registered) | SRV `_sips._quic.<domain>`, NAPTR `SIPS+D2Q` |
 
 Transactions never wait for each other: a lost packet delays only its
@@ -34,6 +36,25 @@ final phone = QuicSipTransport(
 );
 ```
 
-Not done yet: connection migration (the client must rebind its socket
-when the network changes), full chain validation without a supplied
-`TrustStore`, 0-RTT.
+## Connection migration
+
+A phone moving from Wi-Fi to mobile data, or behind a NAT that changes
+its mapping, keeps its connection, registration and calls:
+
+* **Server side.** When an authenticated 1-RTT packet newer than any
+  before arrives from a new address, the connection moves there and
+  sends a PATH_CHALLENGE; until it is answered it sends at most three
+  times what that address sent (anti-amplification). An address that
+  doesn't answer within `pathValidationTimeout` (3 s) is dropped for the
+  last validated one. Replayed or delayed packets move nothing, and only
+  clients migrate. The SIP layer may keep sending to the peer's old
+  address (where it registered from): it still leads to the connection.
+  `pathChanges` reports every move.
+* **Client side.** `rebind()` moves the transport to a new socket and
+  announces it with a PING; it happens by itself when the host's
+  addresses change (checked every `networkCheckInterval`, 5 s) or the
+  socket fails.
+
+Not done yet: 0-RTT, NEW_CONNECTION_ID rotation on migration (the client
+keeps its connection ID, so a path observer can link its addresses),
+congestion-state reset on a path change.

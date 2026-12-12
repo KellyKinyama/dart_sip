@@ -5,10 +5,6 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:dart_quiche/dart_quiche.dart' as q;
-// installInitialKeys: dart_quiche doesn't export it (its own echo server
-// imports it the same way).
-// ignore: implementation_imports
-import 'package:dart_quiche/src/handshake_keys.dart';
 import 'package:sip_core/sip_core.dart';
 import 'package:sip_transport/sip_transport.dart';
 
@@ -33,14 +29,27 @@ const sipQuicAlpn = 'sip';
 ///   stream it ends at once; the receiver ends its side when it arrives.
 ///   A final response repeated after that (2xx retransmission) is dropped:
 ///   QUIC is reliable.
-/// * **Keep-alive.** The side that opened a connection sends a stream of
-///   just CRLF every [keepAliveInterval] (RFC 5626 §4.4.1 style), which
-///   keeps the QUIC idle timer and NAT bindings alive.
+/// * **Keep-alive.** The side that opened a connection sends a QUIC PING
+///   every [keepAliveInterval], which keeps the QUIC idle timer and NAT
+///   bindings alive.
+/// * **Connection migration** (RFC 9000 §9). Packets are matched to
+///   connections by connection ID, not address, so a client whose
+///   address changes (NAT rebinding, Wi-Fi to mobile data) keeps its
+///   connection: when an authenticated packet newer than any before comes
+///   from a new address, the connection moves there and validates it
+///   with a PATH_CHALLENGE, sending at most three times what it received
+///   from it until it answers; a path that doesn't answer within
+///   [pathValidationTimeout] is dropped for the last validated one. The
+///   SIP layer may keep sending to the peer's old address: it still
+///   leads to the connection. [pathChanges] reports moves. A client
+///   rebinds its socket when the network changes ([rebind],
+///   [networkCheckInterval]).
 ///
 /// One UDP socket serves both roles: with a [certificate] it accepts
 /// connections (it is the TLS server); it dials peers it has no
-/// connection with, verifying their certificate as [verifyPeer] and
-/// [serverNameFor] say. Endpoints carry [TransportProtocol.quic].
+/// connection with, verifying their certificate as [verifyPeer],
+/// [trustStore] and [serverNameFor] say. Endpoints carry
+/// [TransportProtocol.quic].
 final class QuicSipTransport implements SipTransport {
   QuicSipTransport({
     required this.bindAddress,
@@ -49,9 +58,12 @@ final class QuicSipTransport implements SipTransport {
     this.serverNameFor,
     this.verifyPeer = true,
     this.trustStore,
+    this.useSystemTrustStore = true,
     this.idleTimeout = const Duration(minutes: 5),
     this.keepAliveInterval = const Duration(seconds: 25),
     this.handshakeTimeout = const Duration(seconds: 10),
+    this.pathValidationTimeout = const Duration(seconds: 3),
+    this.networkCheckInterval = const Duration(seconds: 5),
     this.maxMessageBytes = streamDefaultMaxMessageBytes,
   });
 
@@ -71,14 +83,28 @@ final class QuicSipTransport implements SipTransport {
   /// self-signed peers.
   final bool verifyPeer;
 
-  /// Trust anchors for full chain validation of dialled peers.
+  /// Trust anchors for chain validation of dialled peers; `null`: the
+  /// operating system's roots when [useSystemTrustStore] (where they can
+  /// be read; not on iOS).
   final q.TrustStore? trustStore;
+
+  /// Validate dialled peers' chains against the OS roots when no
+  /// [trustStore] is given (and [verifyPeer] is on).
+  final bool useSystemTrustStore;
 
   /// QUIC `max_idle_timeout`: a connection without packets this long is
   /// dropped.
   final Duration idleTimeout;
   final Duration keepAliveInterval;
   final Duration handshakeTimeout;
+
+  /// How long a peer's new address has to answer its PATH_CHALLENGE.
+  final Duration pathValidationTimeout;
+
+  /// How often a transport with connections it dialled checks the
+  /// host's network interfaces, rebinding its socket when they change
+  /// (`null`: never; call [rebind] on a platform's network events).
+  final Duration? networkCheckInterval;
   final int maxMessageBytes;
 
   static const SipParser _parser = SipParser();
@@ -88,8 +114,23 @@ final class QuicSipTransport implements SipTransport {
   Endpoint? _local;
   StreamController<InboundSipMessage>? _incoming;
   StreamController<TransportEvent>? _events;
-  final Map<String, _Conn> _conns = {};
+  final StreamController<QuicPathChange> _pathChanges =
+      StreamController<QuicPathChange>.broadcast();
+
+  /// Every live connection.
+  final Set<_Conn> _all = {};
+
+  /// Our connection IDs (and a client's original destination ID, for
+  /// its Initial packets) → their connection.
+  final Map<String, _Conn> _byCid = {};
+
+  /// Every address a connection's peer has had → the connection.
+  final Map<String, _Conn> _byAddr = {};
   final Random _rng = Random.secure();
+  Timer? _netTimer;
+  String? _netSnapshot;
+  var _checkingNet = false;
+  Future<void>? _rebinding;
   var _started = false;
   var _closed = false;
 
@@ -105,11 +146,18 @@ final class QuicSipTransport implements SipTransport {
   Stream<TransportEvent> get events =>
       (_events ?? (throw StateError('transport not started'))).stream;
 
+  /// Moves of peers' addresses (connection migration).
+  Stream<QuicPathChange> get pathChanges => _pathChanges.stream;
+
   /// Live connection count (test / introspection helper).
-  int get activeConnections => _conns.length;
+  int get activeConnections => _all.length;
 
   /// Streams open on the connection with [peer] (test helper).
-  int streamsWith(Endpoint peer) => _conns[_key(peer)]?.streams.length ?? 0;
+  int streamsWith(Endpoint peer) => _byAddr[_key(peer)]?.streams.length ?? 0;
+
+  /// The current address of the peer of the connection [peer] led to
+  /// (it moves with migration); `null` without a connection.
+  Endpoint? currentAddressOf(Endpoint peer) => _byAddr[_key(peer)]?.remote;
 
   @override
   Future<void> start() async {
@@ -118,7 +166,14 @@ final class QuicSipTransport implements SipTransport {
     _started = true;
     _incoming = StreamController<InboundSipMessage>.broadcast();
     _events = StreamController<TransportEvent>.broadcast();
-    final socket = await RawDatagramSocket.bind(bindAddress, port);
+    _attach(await RawDatagramSocket.bind(bindAddress, port));
+    final every = networkCheckInterval;
+    if (every != null) {
+      _netTimer = Timer.periodic(every, (_) => _checkNetwork());
+    }
+  }
+
+  void _attach(RawDatagramSocket socket) {
     _socket = socket;
     _out = _SendQueue(socket);
     _local = Endpoint(
@@ -126,19 +181,102 @@ final class QuicSipTransport implements SipTransport {
       port: socket.port,
       protocol: TransportProtocol.quic,
     );
-    socket.listen((e) {
-      if (e == RawSocketEvent.write) return _out?.flush();
-      if (e != RawSocketEvent.read) return;
-      Datagram? d;
-      while ((d = socket.receive()) != null) {
-        _onDatagram(d!);
+    void lost([Object? _]) {
+      // The socket died under us (the network went away): a new one.
+      if (identical(_socket, socket) && !_closed) unawaited(_safeRebind());
+    }
+
+    socket.listen(
+      (e) {
+        if (e == RawSocketEvent.write) return _out?.flush();
+        if (e == RawSocketEvent.closed) return lost();
+        if (e != RawSocketEvent.read) return;
+        Datagram? d;
+        while ((d = socket.receive()) != null) {
+          _onDatagram(d!);
+        }
+      },
+      onError: lost,
+      onDone: lost,
+    );
+  }
+
+  /// Moves the transport to a new UDP socket, as a client does when its
+  /// network changes: its connections carry on from the new socket (the
+  /// peer sees a new address and migrates them, RFC 9000 §9), each
+  /// announced with a PING. A transport on port 0 gets a new port
+  /// ([localEndpoint] changes); one on a fixed port binds it again.
+  Future<void> rebind() {
+    if (!_started || _closed) throw StateError('transport not started');
+    return _rebinding ??= _rebind().whenComplete(() => _rebinding = null);
+  }
+
+  Future<void> _rebind() async {
+    final old = _socket!;
+    final oldOut = _out;
+    final samePort = port != 0;
+    if (samePort) {
+      _socket = null;
+      oldOut?.dispose();
+      old.close();
+    }
+    final socket = await RawDatagramSocket.bind(bindAddress, port);
+    if (_closed) {
+      socket.close();
+      return;
+    }
+    _attach(socket);
+    if (!samePort) {
+      oldOut?.dispose();
+      old.close();
+    }
+    for (final c in _all.toList(growable: false)) {
+      if (c.client == null || !c.established) continue;
+      c.conn.ping();
+      _flush(c);
+      _arm(c);
+    }
+  }
+
+  Future<void> _safeRebind() async {
+    try {
+      await rebind();
+    } on Object catch (e) {
+      _event(_local!, e, 0);
+    }
+  }
+
+  /// Rebinds when the host's addresses change while it has connections
+  /// it dialled (only clients migrate).
+  Future<void> _checkNetwork() async {
+    if (_checkingNet || _closed) return;
+    if (!_all.any((c) => c.client != null)) {
+      _netSnapshot = null;
+      return;
+    }
+    _checkingNet = true;
+    try {
+      final interfaces = await NetworkInterface.list();
+      final now = [
+        for (final i in interfaces)
+          for (final a in i.addresses) '${i.name}/${a.address}',
+      ]..sort();
+      final snapshot = now.join(',');
+      final before = _netSnapshot;
+      _netSnapshot = snapshot;
+      if (before != null && before != snapshot && !_closed) {
+        await _safeRebind();
       }
-    });
+    } on Object {
+      // Interfaces unreadable this time.
+    } finally {
+      _checkingNet = false;
+    }
   }
 
   /// Drops the connection with [dest] (next [send] dials a new one).
   bool dropConnection(Endpoint dest) {
-    final c = _conns[_key(dest)];
+    final c = _byAddr[_key(dest)];
     if (c == null) return false;
     _close(c, reason: 'dropped');
     return true;
@@ -148,22 +286,113 @@ final class QuicSipTransport implements SipTransport {
 
   void _onDatagram(Datagram d) {
     if (_closed) return;
-    var c = _conns[_key2(d.address, d.port)];
-    if (c == null) {
-      c = _accept(d);
+    final from = _endpoint(d.address, d.port);
+    final cid = _dcidOf(d.data);
+    var c = cid == null ? null : _byCid[cid];
+    if (c == null || c.closed) {
+      c = _accept(d, from);
       if (c == null) return;
     }
+    final List<q.ConnectionRecvInfo> got;
     try {
-      c.conn.recvDatagram(d.data);
+      got = c.conn.recvDatagram(d.data);
     } on Object catch (e) {
-      _event(c.remote, e, d.data.length);
+      _event(from, e, d.data.length);
+      return _drive(c);
     }
+    _onPath(c, from, got, d.data.length);
+    _drive(c);
+  }
+
+  /// The destination connection ID of a QUIC packet, as a map key: from
+  /// a long header its length byte; in a short header ours are
+  /// [_cidLength] bytes.
+  static String? _dcidOf(Uint8List b) {
+    if (b.isEmpty) return null;
+    if ((b[0] & 0x80) != 0) {
+      if (b.length < 6) return null;
+      final n = b[5];
+      if (n > 20 || b.length < 6 + n) return null;
+      return _hex(Uint8List.sublistView(b, 6, 6 + n));
+    }
+    if (b.length < 1 + _cidLength) return null;
+    return _hex(Uint8List.sublistView(b, 1, 1 + _cidLength));
+  }
+
+  /// Follows a peer whose address changed (RFC 9000 §9.3): only a
+  /// client moves, only once the handshake is done, and only on an
+  /// authenticated 1-RTT packet newer than every packet before it (an
+  /// old packet replayed or delayed from elsewhere moves nothing).
+  void _onPath(
+    _Conn c,
+    Endpoint from,
+    List<q.ConnectionRecvInfo> got,
+    int bytes,
+  ) {
+    var newest = -1;
+    for (final i in got) {
+      if (i.epoch == q.Epoch.application && i.pktNum > newest) {
+        newest = i.pktNum;
+      }
+    }
+    final newer = newest > c.largestPn;
+    if (newer) c.largestPn = newest;
+    if (_same(from, c.remote)) {
+      // More from a path being validated: more may be sent to it.
+      final check = c.check;
+      if (check != null) {
+        check.budget += 3 * bytes;
+        _release(c);
+      }
+      return;
+    }
+    if (!newer || c.server == null || !c.established) return;
+    _migrate(c, from, bytes);
+  }
+
+  void _migrate(_Conn c, Endpoint to, int bytes) {
+    final from = c.remote;
+    final pending = c.check;
+    pending?.timer.cancel();
+    c.check = null;
+    c.remote = to;
+    _alias(c, to);
+    if (c.validated.contains(_key(to))) {
+      _release(c);
+      _pathChanges.add(QuicPathChange._(from, to, QuicPathState.validated));
+      return;
+    }
+    final challenge = Uint8List.fromList(
+      List.generate(8, (_) => _rng.nextInt(256)),
+    );
+    c.conn.sendPathChallenge(challenge);
+    c.check = _PathCheck(
+      challenge: challenge,
+      // The last validated path, should this one not answer.
+      fallback: pending?.fallback ?? from,
+      // RFC 9000 §8.2.1/§9.3: three times what came from it.
+      budget: 3 * bytes,
+      timer: Timer(pathValidationTimeout, () => _pathFailed(c)),
+    );
+    _pathChanges.add(QuicPathChange._(from, to, QuicPathState.validating));
+  }
+
+  void _pathFailed(_Conn c) {
+    final check = c.check;
+    if (check == null || c.closed) return;
+    c.check = null;
+    final failed = c.remote;
+    // Its alias stays: SIP may answer a message that came that way, and
+    // that should reach the connection, not dial the address.
+    c.remote = check.fallback;
+    _pathChanges.add(QuicPathChange._(failed, c.remote, QuicPathState.failed));
+    _release(c);
     _drive(c);
   }
 
   /// A new connection from [d]'s source, when it is a QUIC v1 Initial
   /// and the transport has a certificate.
-  _Conn? _accept(Datagram d) {
+  _Conn? _accept(Datagram d, Endpoint from) {
     final cert = certificate;
     if (cert == null || d.data.isEmpty || (d.data[0] & 0x80) == 0) {
       return null;
@@ -182,11 +411,12 @@ final class QuicSipTransport implements SipTransport {
         );
         return null;
       }
-      final hdr = q.Header.fromBytes(q.Octets.withSlice(d.data), 8);
+      final hdr = q.Header.fromBytes(q.Octets.withSlice(d.data), _cidLength);
       if (hdr.ty != q.PacketType.initial) return null;
       final odcid = hdr.dcid.bytes;
+      final localCid = _cid();
       final conn = q.Connection(
-        localCid: _cid(),
+        localCid: localCid,
         isServer: true,
         peerCid: hdr.scid.bytes,
       )..spaces.installInitialKeys(
@@ -196,11 +426,7 @@ final class QuicSipTransport implements SipTransport {
         );
       conn.setLocalMaxIdleTimeout(idleTimeout.inMilliseconds);
       final c = _Conn(
-        remote: Endpoint(
-          address: d.address,
-          port: d.port,
-          protocol: TransportProtocol.quic,
-        ),
+        remote: from,
         conn: conn,
         server: q.TlsServerDriver(
           conn: conn,
@@ -210,21 +436,46 @@ final class QuicSipTransport implements SipTransport {
         ),
         firstStream: 1,
       );
-      _conns[_key(c.remote)] = c;
+      _register(c, [localCid, odcid]);
       return c;
     } on Object catch (e) {
-      _event(
-        Endpoint(
-          address: d.address,
-          port: d.port,
-          protocol: TransportProtocol.quic,
-        ),
-        e,
-        d.data.length,
-      );
+      _event(from, e, d.data.length);
       return null;
     }
   }
+
+  void _register(_Conn c, List<Uint8List> cids) {
+    _all.add(c);
+    for (final id in cids) {
+      final k = _hex(id);
+      c.cids.add(k);
+      _byCid[k] = c;
+    }
+    _alias(c, c.remote);
+    // The handshake validated the address it ran on.
+    c.validated.add(_key(c.remote));
+  }
+
+  void _alias(_Conn c, Endpoint e) {
+    final k = _key(e);
+    final other = _byAddr[k];
+    if (other != null && !identical(other, c)) other.aliases.remove(k);
+    _byAddr[k] = c;
+    c.aliases
+      ..remove(k)
+      ..add(k);
+    if (c.aliases.length > _maxAliases) {
+      // The oldest, but never the first: that is where the peer
+      // registered from.
+      final first = _key(c.origin);
+      final oldest = c.aliases.firstWhere((a) => a != first);
+      c.aliases.remove(oldest);
+      if (identical(_byAddr[oldest], c)) _byAddr.remove(oldest);
+    }
+  }
+
+  /// Addresses remembered per connection (each move adds one).
+  static const _maxAliases = 16;
 
   /// Runs TLS, reads streams, sends what is due and re-arms the timer.
   void _drive(_Conn c) {
@@ -246,24 +497,44 @@ final class QuicSipTransport implements SipTransport {
       if (c.client != null) _startKeepAlive(c);
     }
     if (c.established) _read(c);
+    final check = c.check;
+    if (check != null && c.conn.isPathChallengeAnswered(check.challenge)) {
+      check.timer.cancel();
+      c.check = null;
+      c.validated.add(_key(c.remote));
+      _pathChanges.add(
+        QuicPathChange._(check.fallback, c.remote, QuicPathState.validated),
+      );
+      _release(c);
+    }
     _flush(c);
     if (c.conn.isDraining) return _forget(c);
     _arm(c);
   }
 
   void _read(_Conn c) {
-    final live = c.conn.streamIds.toList(growable: false);
-    // Streams QUIC has freed needn't be remembered as retired.
-    c.retired.retainAll(live);
-    for (final id in live) {
-      // Done with: only the peer's FIN may still come.
-      if (c.retired.contains(id)) continue;
+    if (c.retired.length > 256) {
+      // Streams QUIC has freed needn't be remembered as retired.
+      c.retired.retainAll(c.conn.streamIds.toSet());
+    }
+    for (final id in c.conn.readableStreamIds.toList(growable: false)) {
+      if (c.retired.contains(id)) {
+        // Done with: only the peer's FIN may still come.
+        _drain(c, id);
+        continue;
+      }
       final s = c.streams[id] ??= _Stream(id, maxMessageBytes);
-      while (c.conn.streamReadable(id)) {
-        final (n, fin) = c.conn.streamRecv(id, c.scratch);
-        if (n > 0) _receive(c, s, Uint8List.sublistView(c.scratch, 0, n));
-        if (fin) s.finReceived = true;
-        if (n == 0) break;
+      try {
+        while (c.conn.streamReadable(id)) {
+          final (n, fin) = c.conn.streamRecv(id, c.scratch);
+          if (n > 0) _receive(c, s, Uint8List.sublistView(c.scratch, 0, n));
+          if (fin) s.finReceived = true;
+          if (n == 0) break;
+        }
+      } on Object {
+        // Reset by the peer: its transaction is abandoned.
+        _retire(c, s);
+        continue;
       }
       // A peer stream that carried no request (a keep-alive): nothing
       // will be answered on it.
@@ -271,6 +542,17 @@ final class QuicSipTransport implements SipTransport {
         _finish(c, s);
         _retire(c, s);
       }
+    }
+  }
+
+  void _drain(_Conn c, int id) {
+    try {
+      while (c.conn.streamReadable(id)) {
+        final (n, _) = c.conn.streamRecv(id, c.scratch);
+        if (n == 0) break;
+      }
+    } on Object {
+      // Reset: nothing to read.
     }
   }
 
@@ -385,16 +667,24 @@ final class QuicSipTransport implements SipTransport {
   }
 
   Future<_Conn> _connectionFor(Endpoint dest) async {
-    final existing = _conns[_key(dest)];
+    final existing = _byAddr[_key(dest)];
     if (existing != null && !existing.closed) return existing;
-    if (_out == null) throw StateError('transport not started');
+    var trust = trustStore;
+    if (trust == null && verifyPeer && useSystemTrustStore) {
+      trust = await q.loadSystemTrustStoreAsync();
+      final raced = _byAddr[_key(dest)];
+      if (raced != null && !raced.closed) return raced;
+    }
+    if (_out == null || _closed) throw StateError('transport not started');
     final dcid = _cid();
-    final conn = q.Connection(localCid: _cid(), isServer: false, peerCid: dcid)
-      ..spaces.installInitialKeys(
-        cid: dcid,
-        version: q.protocolVersionV1,
-        isServer: false,
-      );
+    final localCid = _cid();
+    final conn =
+        q.Connection(localCid: localCid, isServer: false, peerCid: dcid)
+          ..spaces.installInitialKeys(
+            cid: dcid,
+            version: q.protocolVersionV1,
+            isServer: false,
+          );
     conn.setLocalMaxIdleTimeout(idleTimeout.inMilliseconds);
     final name = serverNameFor?.call(dest);
     final client = q.TlsClientDriver(
@@ -402,11 +692,11 @@ final class QuicSipTransport implements SipTransport {
       hostname: name ?? dest.address.address,
       verifyHostname: verifyPeer && name != null,
       verifyValidity: verifyPeer,
-      trustStore: trustStore,
+      trustStore: trust,
       alpns: const [sipQuicAlpn],
     );
     final c = _Conn(remote: dest, conn: conn, client: client, firstStream: 0);
-    _conns[_key(dest)] = c;
+    _register(c, [localCid]);
     client.start();
     _flush(c);
     _arm(c);
@@ -469,15 +759,11 @@ final class QuicSipTransport implements SipTransport {
     c.keepAlive?.cancel();
     c.keepAlive = Timer.periodic(keepAliveInterval, (_) {
       if (c.closed) return;
-      final s = _open(c, null);
-      _write(c, s, _crlfCrlf, fin: true);
-      _retire(c, s);
+      c.conn.ping();
       _flush(c);
       _arm(c);
     });
   }
-
-  static final _crlfCrlf = Uint8List.fromList('\r\n\r\n'.codeUnits);
 
   /// How long a finished transaction is remembered, so late repeats of
   /// its final response are dropped: 64*T1, as long as a UAS repeats a
@@ -496,7 +782,32 @@ final class QuicSipTransport implements SipTransport {
         return;
       }
       if (d == null) return;
-      out.send(d, c.remote.address, c.remote.port);
+      _emit(c, d);
+    }
+  }
+
+  /// Sends [d] on [c]'s path; to a path not yet validated, only within
+  /// its anti-amplification budget (the rest waits for its answer).
+  void _emit(_Conn c, Uint8List d) {
+    final check = c.check;
+    if (check != null) {
+      if (c.held.isNotEmpty || d.length > check.budget) {
+        c.held.add(d);
+        // QUIC retransmits what is lost; don't hoard.
+        if (c.held.length > 64) c.held.removeFirst();
+        return;
+      }
+      check.budget -= d.length;
+    }
+    _out?.send(d, c.remote.address, c.remote.port);
+  }
+
+  void _release(_Conn c) {
+    if (c.held.isEmpty) return;
+    final held = c.held.toList(growable: false);
+    c.held.clear();
+    for (final d in held) {
+      _emit(c, d);
     }
   }
 
@@ -531,7 +842,13 @@ final class QuicSipTransport implements SipTransport {
 
   void _forget(_Conn c) {
     c.dispose();
-    if (identical(_conns[_key(c.remote)], c)) _conns.remove(_key(c.remote));
+    _all.remove(c);
+    for (final k in c.aliases) {
+      if (identical(_byAddr[k], c)) _byAddr.remove(k);
+    }
+    for (final k in c.cids) {
+      if (identical(_byCid[k], c)) _byCid.remove(k);
+    }
     if (!c.ready.isCompleted) {
       c.ready.completeError(TransportError('connection to ${c.remote} closed'));
       // Nobody may be waiting.
@@ -561,20 +878,35 @@ final class QuicSipTransport implements SipTransport {
     }
   }
 
-  Uint8List _cid() =>
-      Uint8List.fromList(List.generate(8, (_) => _rng.nextInt(256)));
+  /// Length of our connection IDs (short headers carry no length).
+  static const _cidLength = 8;
 
-  static String _key(Endpoint e) => _key2(e.address, e.port);
-  static String _key2(InternetAddress a, int port) => '${a.address}:$port';
+  Uint8List _cid() => Uint8List.fromList(
+        List.generate(_cidLength, (_) => _rng.nextInt(256)),
+      );
+
+  static String _hex(Uint8List b) =>
+      b.map((x) => x.toRadixString(16).padLeft(2, '0')).join();
+
+  static Endpoint _endpoint(InternetAddress a, int port) =>
+      Endpoint(address: a, port: port, protocol: TransportProtocol.quic);
+
+  static bool _same(Endpoint a, Endpoint b) =>
+      a.port == b.port && a.address.address == b.address.address;
+
+  static String _key(Endpoint e) => '${e.address.address}:${e.port}';
 
   @override
   Future<void> close() async {
     if (_closed) return;
     _closed = true;
-    for (final c in _conns.values.toList(growable: false)) {
+    _netTimer?.cancel();
+    for (final c in _all.toList(growable: false)) {
       _close(c, reason: 'shutdown');
     }
-    _conns.clear();
+    _all.clear();
+    _byAddr.clear();
+    _byCid.clear();
     // Let the CONNECTION_CLOSE packets leave.
     await Future<void>.delayed(const Duration(milliseconds: 20));
     _out?.dispose();
@@ -582,7 +914,48 @@ final class QuicSipTransport implements SipTransport {
     _socket = null;
     await _incoming?.close();
     await _events?.close();
+    await _pathChanges.close();
   }
+}
+
+/// How a peer's address change went ([QuicSipTransport.pathChanges]).
+enum QuicPathState {
+  /// The connection moved to [QuicPathChange.to] and is checking it.
+  validating,
+
+  /// [QuicPathChange.to] answered (or had before): the connection is
+  /// there.
+  validated,
+
+  /// [QuicPathChange.from] didn't answer: the connection is back on
+  /// [QuicPathChange.to], its last validated path.
+  failed,
+}
+
+/// A peer's address change on a QUIC connection (RFC 9000 §9).
+final class QuicPathChange {
+  const QuicPathChange._(this.from, this.to, this.state);
+
+  final Endpoint from;
+  final Endpoint to;
+  final QuicPathState state;
+
+  @override
+  String toString() => 'QuicPathChange($from -> $to, ${state.name})';
+}
+
+final class _PathCheck {
+  _PathCheck({
+    required this.challenge,
+    required this.fallback,
+    required this.budget,
+    required this.timer,
+  });
+
+  final Uint8List challenge;
+  final Endpoint fallback;
+  int budget;
+  final Timer timer;
 }
 
 final class _Conn {
@@ -592,13 +965,34 @@ final class _Conn {
     required int firstStream,
     this.server,
     this.client,
-  }) : nextStream = firstStream;
+  })  : origin = remote,
+        nextStream = firstStream;
 
-  final Endpoint remote;
+  /// The peer's current address.
+  Endpoint remote;
+
+  /// Its address when the connection was made.
+  final Endpoint origin;
   final q.Connection conn;
   final q.TlsServerDriver? server;
   final q.TlsClientDriver? client;
   final Map<int, _Stream> streams = {};
+
+  /// Keys of every address of the peer, and of our connection IDs.
+  final Set<String> aliases = {};
+  final Set<String> cids = {};
+
+  /// Addresses of the peer known to be its (validated).
+  final Set<String> validated = {};
+
+  /// The newest 1-RTT packet number received.
+  int largestPn = -1;
+
+  /// Validation of the peer's new address, while it runs.
+  _PathCheck? check;
+
+  /// Datagrams waiting for [check] (over its amplification budget).
+  final Queue<Uint8List> held = Queue();
 
   /// Streams whose transaction is over but QUIC still tracks.
   final Set<int> retired = {};
@@ -622,6 +1016,8 @@ final class _Conn {
     closed = true;
     timer?.cancel();
     keepAlive?.cancel();
+    check?.timer.cancel();
+    held.clear();
   }
 }
 

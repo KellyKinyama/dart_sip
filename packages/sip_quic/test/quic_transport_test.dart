@@ -7,7 +7,6 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:dart_quiche/dart_quiche.dart' show generateSelfSignedP256Cert;
 import 'package:sip_core/sip_core.dart';
 import 'package:sip_quic/sip_quic.dart';
 import 'package:sip_transport/sip_transport.dart';
@@ -212,8 +211,8 @@ void main() {
     await _settle(700);
     expect(atServer.pending, 0);
     expect(server.activeConnections, 1);
-    expect(server.streamsWith(req.source), lessThanOrEqualTo(1),
-        reason: 'keep-alive streams are closed, not kept');
+    expect(server.streamsWith(req.source), 1,
+        reason: 'only the unanswered OPTIONS: keep-alives are PINGs');
   });
 
   test('a client-only transport takes no connections', () async {
@@ -239,4 +238,183 @@ void main() {
       throwsA(isA<TransportError>()),
     );
   });
+
+  group('connection migration', () {
+    late _Nat nat;
+    late List<QuicPathChange> moves;
+
+    setUp(() async {
+      await server.close();
+      server = QuicSipTransport(
+        bindAddress: _lo,
+        port: 0,
+        certificate: cert,
+        pathValidationTimeout: const Duration(milliseconds: 400),
+      );
+      await server.start();
+      atServer = _Inbox(server);
+      serverEp = server.localEndpoint;
+      moves = [];
+      server.pathChanges.listen(moves.add);
+      nat = await _Nat.start(serverEp);
+      addTearDown(nat.close);
+    });
+
+    /// REGISTER through the NAT; returns where the server saw it from.
+    Future<Endpoint> register() async {
+      await client.send(_request('REGISTER', 'z9hG4bKr1'), nat.front);
+      final req = await atServer.next();
+      await server.send(_response(200, 'z9hG4bKr1', 'REGISTER'), req.source);
+      await atClient.next();
+      return req.source;
+    }
+
+    test('the server follows a client whose NAT mapping changes', () async {
+      final first = await register();
+      expect(first.port, nat.back.port);
+
+      await nat.rebind();
+      await client.send(_request('OPTIONS', 'z9hG4bKo1'), nat.front);
+      final opt = await atServer.next();
+      expect(opt.source.port, nat.back.port);
+      expect(opt.source.port, isNot(first.port));
+      await server.send(_response(200, 'z9hG4bKo1', 'OPTIONS'), opt.source);
+      expect(((await atClient.next()).message as SipResponse).statusCode, 200);
+
+      await _settle();
+      expect(moves.map((m) => m.state), [
+        QuicPathState.validating,
+        QuicPathState.validated,
+      ]);
+      expect(server.currentAddressOf(first)?.port, nat.back.port);
+
+      // The registrar still has the old address: it leads to the
+      // connection, wherever the client now is.
+      await server.send(_request('INVITE', 'z9hG4bKi1'), first);
+      final inv = await atClient.next();
+      expect((inv.message as SipRequest).method, 'INVITE');
+      expect(server.activeConnections, 1);
+    });
+
+    test('an old packet replayed from elsewhere moves nothing', () async {
+      final first = await register();
+      final old = nat.fromClient.last;
+      final spoof = await RawDatagramSocket.bind(_lo, 0);
+      addTearDown(spoof.close);
+      spoof.send(old, serverEp.address, serverEp.port);
+      await _settle();
+      expect(moves, isEmpty);
+      expect(server.currentAddressOf(first)?.port, nat.back.port);
+    });
+
+    test('a new path that never answers is dropped for the old one', () async {
+      final first = await register();
+      // An on-path attacker forwards the client's next packet from an
+      // address of its own that leads nowhere.
+      nat.divertNext = true;
+      await client.send(_request('OPTIONS', 'z9hG4bKo2'), nat.front);
+      final opt = await atServer.next();
+      expect(opt.source.port, isNot(first.port));
+      // The answer waits for the path; then goes the validated way.
+      await server.send(_response(200, 'z9hG4bKo2', 'OPTIONS'), opt.source);
+      expect(((await atClient.next()).message as SipResponse).statusCode, 200);
+
+      // Back on the client's real path: the check timed out, or the
+      // client's own next packet (newer) came that way first.
+      expect(moves.first.state, QuicPathState.validating);
+      expect(moves.last.state,
+          isIn([QuicPathState.failed, QuicPathState.validated]));
+      expect(moves.last.to.port, first.port);
+      expect(server.currentAddressOf(first)?.port, first.port);
+    });
+
+    test('a client that rebinds its socket keeps its connection', () async {
+      await client.send(_request('REGISTER', 'z9hG4bKr2'), serverEp);
+      final req = await atServer.next();
+      await server.send(_response(200, 'z9hG4bKr2', 'REGISTER'), req.source);
+      await atClient.next();
+      final before = client.localEndpoint;
+
+      await client.rebind();
+      expect(client.localEndpoint.port, isNot(before.port));
+      await _settle();
+      expect(
+          server.currentAddressOf(req.source)?.port, client.localEndpoint.port);
+
+      await server.send(_request('MESSAGE', 'z9hG4bKm1'), req.source);
+      final msg = await atClient.next();
+      expect((msg.message as SipRequest).method, 'MESSAGE');
+      expect(client.activeConnections, 1);
+      expect(server.activeConnections, 1);
+    });
+  });
+}
+
+/// A NAT between the client and the server: the client sends to
+/// [front]; the server sees [back], which [rebind] replaces.
+final class _Nat {
+  _Nat._(this.server, this.front_);
+
+  static Future<_Nat> start(Endpoint server) async {
+    final front = await RawDatagramSocket.bind(_lo, 0);
+    final nat = _Nat._(server, front);
+    nat._attach(await RawDatagramSocket.bind(_lo, 0));
+    front.listen((e) {
+      if (e != RawSocketEvent.read) return;
+      Datagram? d;
+      while ((d = front.receive()) != null) {
+        nat._client = (d!.address, d.port);
+        final data = d.data;
+        nat.fromClient.add(data);
+        if (nat.divertNext) {
+          nat.divertNext = false;
+          nat._divert.then((s) => s.send(data, server.address, server.port));
+        } else {
+          nat.back.send(data, server.address, server.port);
+        }
+      }
+    });
+    return nat;
+  }
+
+  final Endpoint server;
+  final RawDatagramSocket front_;
+  late RawDatagramSocket back;
+  (InternetAddress, int)? _client;
+  final List<Uint8List> fromClient = [];
+
+  /// Send the client's next datagram from a socket nothing comes back
+  /// through.
+  var divertNext = false;
+  late final Future<RawDatagramSocket> _divert = RawDatagramSocket.bind(_lo, 0);
+
+  Endpoint get front => Endpoint(
+        address: _lo,
+        port: front_.port,
+        protocol: TransportProtocol.quic,
+      );
+
+  void _attach(RawDatagramSocket s) {
+    back = s;
+    s.listen((e) {
+      if (e != RawSocketEvent.read) return;
+      Datagram? d;
+      while ((d = s.receive()) != null) {
+        final c = _client;
+        if (c != null) front_.send(d!.data, c.$1, c.$2);
+      }
+    });
+  }
+
+  Future<void> rebind() async {
+    final old = back;
+    _attach(await RawDatagramSocket.bind(_lo, 0));
+    old.close();
+  }
+
+  Future<void> close() async {
+    front_.close();
+    back.close();
+    (await _divert).close();
+  }
 }
