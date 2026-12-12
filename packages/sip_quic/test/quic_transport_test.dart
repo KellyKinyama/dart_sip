@@ -328,6 +328,43 @@ void main() {
       expect(server.currentAddressOf(first)?.port, first.port);
     });
 
+    test('connection IDs change when either end moves (RFC 9000 §9.5)',
+        () async {
+      final first = await register();
+      // Spare IDs reach both ends with the next exchanges.
+      await client.send(_request('OPTIONS', 'z9hG4bKc0'), nat.front);
+      final o0 = await atServer.next();
+      await server.send(_response(200, 'z9hG4bKc0', 'OPTIONS'), o0.source);
+      await atClient.next();
+      await _settle(200);
+
+      // The client moves (a new socket behind the same NAT mapping).
+      final clientBefore = _Nat.dcids(nat.fromClient);
+      final n0 = nat.fromClient.length;
+      await client.rebind();
+      await client.send(_request('OPTIONS', 'z9hG4bKc1'), nat.front);
+      final o1 = await atServer.next();
+      await server.send(_response(200, 'z9hG4bKc1', 'OPTIONS'), o1.source);
+      await atClient.next();
+      final clientAfter = _Nat.dcids(nat.fromClient.skip(n0));
+      expect(clientAfter, isNotEmpty);
+      expect(clientAfter.intersection(clientBefore), isEmpty);
+
+      // The NAT remaps: the server, following, switches too.
+      await _settle(200);
+      final serverBefore = _Nat.dcids(nat.fromServer);
+      await nat.rebind();
+      final n1 = nat.fromServer.length;
+      await client.send(_request('OPTIONS', 'z9hG4bKc2'), nat.front);
+      final o2 = await atServer.next();
+      await server.send(_response(200, 'z9hG4bKc2', 'OPTIONS'), o2.source);
+      await atClient.next();
+      final serverAfter = _Nat.dcids(nat.fromServer.skip(n1));
+      expect(serverAfter, isNotEmpty);
+      expect(serverAfter.intersection(serverBefore), isEmpty);
+      expect(server.currentAddressOf(first)?.port, nat.back.port);
+    });
+
     test('a client that rebinds its socket keeps its connection', () async {
       await client.send(_request('REGISTER', 'z9hG4bKr2'), serverEp);
       final req = await atServer.next();
@@ -384,6 +421,13 @@ final class _Nat {
   late RawDatagramSocket back;
   (InternetAddress, int)? _client;
   final List<Uint8List> fromClient = [];
+  final List<Uint8List> fromServer = [];
+
+  /// Destination connection IDs of short-header packets in [packets].
+  static Set<String> dcids(Iterable<Uint8List> packets) => {
+        for (final d in packets)
+          if (d.length > 9 && (d[0] & 0x80) == 0) d.sublist(1, 9).join(','),
+      };
 
   /// Send the client's next datagram from a socket nothing comes back
   /// through.
@@ -403,7 +447,8 @@ final class _Nat {
       Datagram? d;
       while ((d = s.receive()) != null) {
         final c = _client;
-        if (c != null) front_.send(d!.data, c.$1, c.$2);
+        fromServer.add(d!.data);
+        if (c != null) front_.send(d.data, c.$1, c.$2);
       }
     });
   }

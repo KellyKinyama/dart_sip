@@ -54,7 +54,11 @@ its mapping, keeps its connection, registration and calls:
   announces it with a PING; it happens by itself when the host's
   addresses change (checked every `networkCheckInterval`, 5 s) or the
   socket fails.
+* **Connection IDs.** Both ends keep the other supplied with spare
+  connection IDs; each move (a client's rebind, the server following a
+  client) switches to one not used before and retires the old, so a path
+  observer can't link the addresses (RFC 9000 §9.5). The congestion
+  window and RTT estimate restart on a new path (§9.4; not for a
+  port-only NAT rebinding).
 
-Not done yet: 0-RTT, NEW_CONNECTION_ID rotation on migration (the client
-keeps its connection ID, so a path observer can link its addresses),
-congestion-state reset on a path change.
+Not done yet: 0-RTT.

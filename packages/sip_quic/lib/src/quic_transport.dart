@@ -248,6 +248,9 @@ final class QuicSipTransport implements SipTransport {
     }
     for (final c in _all.toList(growable: false)) {
       if (c.client == null || !c.established) continue;
+      // A connection ID the old address never used (RFC 9000 §9.5).
+      c.conn.switchPeerConnectionId();
+      c.conn.resetCongestionForNewPath();
       c.conn.ping();
       _flush(c);
       _arm(c);
@@ -373,6 +376,11 @@ final class QuicSipTransport implements SipTransport {
     c.check = null;
     c.remote = to;
     _alias(c, to);
+    // Toward a new address, a connection ID of the client's not used on
+    // the old one (RFC 9000 §9.5).
+    c.conn.switchPeerConnectionId();
+    // A port-only change is a NAT rebinding on the same path (§9.4).
+    if (from.address != to.address) c.conn.resetCongestionForNewPath();
     if (c.validated.contains(_key(to))) {
       _release(c);
       _pathChanges.add(QuicPathChange._(from, to, QuicPathState.validated));
@@ -460,6 +468,21 @@ final class QuicSipTransport implements SipTransport {
     }
   }
 
+  /// Keeps the peer supplied with spare connection IDs of ours (routed to
+  /// [c]), and forgets the ones it retired.
+  void _topUpCids(_Conn c) {
+    for (final id in c.conn.takeRetiredLocalConnectionIds()) {
+      final k = _hex(id);
+      c.cids.remove(k);
+      if (identical(_byCid[k], c)) _byCid.remove(k);
+    }
+    for (final id in c.conn.issueSpareConnectionIds(_cid)) {
+      final k = _hex(id);
+      c.cids.add(k);
+      _byCid[k] = c;
+    }
+  }
+
   void _register(_Conn c, List<Uint8List> cids) {
     _all.add(c);
     for (final id in cids) {
@@ -512,7 +535,10 @@ final class QuicSipTransport implements SipTransport {
       c.ready.complete();
       if (c.client != null) _startKeepAlive(c);
     }
-    if (c.established) _read(c);
+    if (c.established) {
+      _read(c);
+      _topUpCids(c);
+    }
     final check = c.check;
     if (check != null && c.conn.isPathChallengeAnswered(check.challenge)) {
       check.timer.cancel();
