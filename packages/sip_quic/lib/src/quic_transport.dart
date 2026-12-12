@@ -134,9 +134,24 @@ final class QuicSipTransport implements SipTransport {
   var _started = false;
   var _closed = false;
 
+  /// The address the transport started on. It stays the same across
+  /// [rebind]: it is what SIP advertises (Via, Contact), and over QUIC
+  /// the connection, not that address, carries messages back, so a stable
+  /// Contact keeps one registrar binding per phone through network
+  /// changes. [boundEndpoint] is the socket's address now.
   @override
   Endpoint get localEndpoint =>
       _local ?? (throw StateError('transport not started'));
+
+  /// The UDP socket's current address (changes with [rebind]).
+  Endpoint get boundEndpoint {
+    final s = _socket ?? (throw StateError('transport not started'));
+    return Endpoint(
+      address: s.address,
+      port: s.port,
+      protocol: TransportProtocol.quic,
+    );
+  }
 
   @override
   Stream<InboundSipMessage> get incoming =>
@@ -176,7 +191,7 @@ final class QuicSipTransport implements SipTransport {
   void _attach(RawDatagramSocket socket) {
     _socket = socket;
     _out = _SendQueue(socket);
-    _local = Endpoint(
+    _local ??= Endpoint(
       address: socket.address,
       port: socket.port,
       protocol: TransportProtocol.quic,
@@ -205,7 +220,8 @@ final class QuicSipTransport implements SipTransport {
   /// network changes: its connections carry on from the new socket (the
   /// peer sees a new address and migrates them, RFC 9000 §9), each
   /// announced with a PING. A transport on port 0 gets a new port
-  /// ([localEndpoint] changes); one on a fixed port binds it again.
+  /// ([boundEndpoint]; [localEndpoint] stays); one on a fixed port binds
+  /// it again.
   Future<void> rebind() {
     if (!_started || _closed) throw StateError('transport not started');
     return _rebinding ??= _rebind().whenComplete(() => _rebinding = null);

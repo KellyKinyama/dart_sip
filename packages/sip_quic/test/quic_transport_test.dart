@@ -333,13 +333,15 @@ void main() {
       final req = await atServer.next();
       await server.send(_response(200, 'z9hG4bKr2', 'REGISTER'), req.source);
       await atClient.next();
-      final before = client.localEndpoint;
+      final before = client.boundEndpoint;
 
       await client.rebind();
-      expect(client.localEndpoint.port, isNot(before.port));
+      expect(client.boundEndpoint.port, isNot(before.port));
+      // What SIP advertises stays: one registrar binding per phone.
+      expect(client.localEndpoint.port, before.port);
       await _settle();
       expect(
-          server.currentAddressOf(req.source)?.port, client.localEndpoint.port);
+          server.currentAddressOf(req.source)?.port, client.boundEndpoint.port);
 
       await server.send(_request('MESSAGE', 'z9hG4bKm1'), req.source);
       final msg = await atClient.next();
