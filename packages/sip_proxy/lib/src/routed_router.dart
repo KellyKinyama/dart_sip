@@ -179,6 +179,7 @@ final class RoutedRouter implements Router {
       'TLS' => TransportProtocol.tls,
       'WS' => TransportProtocol.ws,
       'WSS' => TransportProtocol.wss,
+      'QUIC' => TransportProtocol.quic,
       _ => TransportProtocol.udp,
     };
   }

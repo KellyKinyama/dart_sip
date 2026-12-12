@@ -113,6 +113,7 @@ final class SipResolver {
       TransportProtocol.tls,
       TransportProtocol.ws,
       TransportProtocol.wss,
+      TransportProtocol.quic,
     ].where(_supported.contains).toList();
 
     for (final t in probeOrder) {
@@ -148,6 +149,8 @@ final class SipResolver {
           return TransportProtocol.ws;
         case 'wss':
           return TransportProtocol.wss;
+        case 'quic':
+          return TransportProtocol.quic;
       }
     }
     return uri.scheme == 'sips'
@@ -167,6 +170,9 @@ final class SipResolver {
         return '_sip._ws.$host';
       case TransportProtocol.wss:
         return '_sips._wss.$host';
+      // Not registered with IANA: SIP over QUIC has no RFC yet.
+      case TransportProtocol.quic:
+        return '_sips._quic.$host';
     }
   }
 
@@ -203,6 +209,11 @@ final class SipResolver {
       case 'SIPS+D2W':
         return _supported.contains(TransportProtocol.wss)
             ? TransportProtocol.wss
+            : null;
+      // Not registered with IANA (no RFC yet), like `_sips._quic`.
+      case 'SIPS+D2Q':
+        return _supported.contains(TransportProtocol.quic)
+            ? TransportProtocol.quic
             : null;
       default:
         return null;

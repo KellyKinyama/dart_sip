@@ -266,9 +266,7 @@ final class TransactionalUacRunner implements UacRunnerOps {
   void _maybePromoteDialog(UacInviteHandle handle, SipResponse rsp) {
     final toTag = rsp.parseTo().tag;
     if (toTag == null || toTag.isEmpty || rsp.statusCode < 101) return;
-    final secure =
-        handle.ctx.destination.protocol == TransportProtocol.tls ||
-            handle.ctx.destination.protocol == TransportProtocol.wss;
+    final secure = handle.ctx.destination.protocol.secure;
     if (handle.dialog == null) {
       try {
         handle.setDialog(

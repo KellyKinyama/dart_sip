@@ -210,6 +210,7 @@ final class StatelessProxy implements Router {
         'TLS' => TransportProtocol.tls,
         'WS' => TransportProtocol.ws,
         'WSS' => TransportProtocol.wss,
+        'QUIC' => TransportProtocol.quic,
         _ => TransportProtocol.udp,
       };
 

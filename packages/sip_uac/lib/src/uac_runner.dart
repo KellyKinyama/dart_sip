@@ -197,8 +197,7 @@ final class UacRunner implements UacRunnerOps {
   ) {
     final toTag = rsp.parseTo().tag;
     if (toTag == null || toTag.isEmpty || rsp.statusCode < 101) return;
-    final secure = inbound.source.protocol == TransportProtocol.tls ||
-        inbound.source.protocol == TransportProtocol.wss;
+    final secure = inbound.source.protocol.secure;
     if (handle.dialog == null) {
       try {
         handle.setDialog(

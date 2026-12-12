@@ -296,9 +296,7 @@ final class TransactionalUasRunner {
       dialog = Dialog.uasFromRequest(
         req,
         localTag: localTag,
-        secure:
-            inbound.source.protocol == TransportProtocol.tls ||
-            inbound.source.protocol == TransportProtocol.wss,
+        secure: inbound.source.protocol.secure,
       );
     } on ArgumentError {
       await _replyViaServerTx(inbound, UasReply.status(400, 'Bad Request'));

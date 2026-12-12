@@ -2,13 +2,18 @@ import 'dart:io';
 
 import 'package:meta/meta.dart';
 
-/// SIP transport protocols (RFC 3261 §18 + RFC 7118 for WS / WSS).
+/// SIP transport protocols (RFC 3261 §18 + RFC 7118 for WS / WSS, and
+/// QUIC: SIP over QUIC as dart_sip's `sip_quic` defines it, no RFC yet).
 enum TransportProtocol {
   udp('UDP', 5060),
   tcp('TCP', 5060),
   tls('TLS', 5061),
   ws('WS', 80),
-  wss('WSS', 443);
+  wss('WSS', 443),
+
+  /// QUIC (RFC 9000) with ALPN `sip`, one stream per transaction; secure
+  /// like TLS. See `package:sip_quic`.
+  quic('QUIC', 443);
 
   const TransportProtocol(this.token, this.defaultPort);
 
@@ -17,6 +22,10 @@ enum TransportProtocol {
 
   /// IANA-assigned default port.
   final int defaultPort;
+
+  /// Encrypted end to end to the next hop (TLS, WSS, QUIC): a dialog
+  /// over it is secure (RFC 3261 §12.1.1).
+  bool get secure => this == tls || this == wss || this == quic;
 }
 
 /// An addressable SIP peer at a single transport.
