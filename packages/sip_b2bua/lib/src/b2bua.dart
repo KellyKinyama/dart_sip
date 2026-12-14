@@ -390,6 +390,31 @@ enum B2buaEndReason {
   transferred,
 }
 
+/// A party of an answered call sent an INFO (RFC 6086), e.g. a DTMF digit
+/// (`application/dtmf-relay`). It is relayed to the other party too.
+final class B2buaCallInfo extends B2buaCallEvent {
+  const B2buaCallInfo(
+    super.aCallId, {
+    required this.fromCaller,
+    required this.contentType,
+    required this.body,
+    this.infoPackage,
+  });
+
+  /// The party on the caller's side sent it; otherwise the callee's.
+  final bool fromCaller;
+  final String? contentType;
+  final Uint8List body;
+
+  /// Its `Info-Package` header (RFC 6086), if any.
+  final String? infoPackage;
+
+  @override
+  String toString() =>
+      'B2buaCallInfo($aCallId, ${fromCaller ? 'caller' : 'callee'}, '
+      '$contentType)';
+}
+
 final class B2buaCallEnded extends B2buaCallEvent {
   const B2buaCallEnded(super.aCallId, {required this.reason, this.statusCode});
 
@@ -497,6 +522,7 @@ final class B2bua {
     this.onJoin,
     this.contactFor,
     this.allowFor,
+    this.answersInfo,
     String Function()? branchFactory,
     String Function()? callIdFactory,
   }) : _aDialogStore = aDialogStore ?? InMemoryDialogStore(),
@@ -602,7 +628,7 @@ final class B2bua {
 
   /// Methods the B2BUA handles.
   static const defaultAllow =
-      'INVITE, ACK, CANCEL, BYE, OPTIONS, REFER, NOTIFY, UPDATE';
+      'INVITE, ACK, CANCEL, BYE, OPTIONS, REFER, NOTIFY, UPDATE, INFO';
 
   String _allow(Endpoint peer) => allowFor?.call(peer) ?? defaultAllow;
 
@@ -634,6 +660,13 @@ final class B2bua {
   /// name), so a PBX that knows its users should decide. When `null`,
   /// both dialogs must have the same remote URI.
   final B2buaJoinFn? onJoin;
+
+  /// INFO bodies the B2BUA itself takes (by Content-Type), e.g. DTMF a
+  /// PBX acts on: answered 200 at once, whatever the other party says (or
+  /// whether it answers), so a party that refuses INFO doesn't make the
+  /// sender give up. Others get the other party's answer. Every INFO is
+  /// relayed and reported ([B2buaCallInfo]).
+  final bool Function(String? contentType)? answersInfo;
 
   final DialogStore _aDialogStore;
   final DialogStore _bDialogStore;
@@ -1381,6 +1414,8 @@ final class B2bua {
         return _bridgeRefer(local, req);
       case 'NOTIFY':
         return _bridgeNotify(local, req);
+      case 'INFO':
+        return _bridgeInfo(local, req);
       default:
         return UasReply.status(405, 'Method Not Allowed');
     }
@@ -1700,6 +1735,54 @@ final class B2bua {
         contentType: req.firstHeader('content-type')?.value().trim(),
         extraHeaders: extra,
       );
+      return UasReply.status(fin.statusCode, fin.reasonPhrase);
+    } catch (e, st) {
+      onError?.call(e, st);
+      return UasReply.status(500, 'Server Internal Error');
+    }
+  }
+
+  /// An INFO from one party (RFC 6086): reported ([B2buaCallInfo]) and
+  /// relayed to the other with its body, Content-Type and Info-Package.
+  Future<UasReply> _bridgeInfo(Dialog localDialog, SipRequest req) async {
+    final bridge = _bridges[localDialog.id];
+    if (bridge == null) {
+      return UasReply.status(481, 'Call/Transaction Does Not Exist');
+    }
+    final local = bridge.endOf(localDialog.id);
+    final route = bridge.other(local);
+    final contentType = req.firstHeader('content-type')?.value().trim();
+    final infoPackage = req.firstHeader('info-package')?.value().trim();
+    final body = req.bodyBytes();
+    _emitCallEvent(
+      B2buaCallInfo(
+        bridge.aCallId,
+        fromCaller: local.side == _Side.a,
+        contentType: contentType,
+        body: Uint8List.fromList(body),
+        infoPackage: infoPackage,
+      ),
+    );
+    final relayed = _sendInDialogNonInvite(
+      transport: route.transport,
+      manager: route.manager,
+      dialog: route.dialog,
+      localContact: route.localContact,
+      destination: route.destination,
+      method: 'INFO',
+      body: body,
+      contentType: contentType,
+      extraHeaders: [
+        if (infoPackage != null) MapEntry('Info-Package', infoPackage),
+      ],
+    );
+    if (answersInfo?.call(contentType) ?? false) {
+      // Ours to answer: the peer's answer (or silence) doesn't matter.
+      unawaited(relayed.then((_) {}, onError: (Object _) {}));
+      return UasReply.ok();
+    }
+    try {
+      final fin = await relayed;
       return UasReply.status(fin.statusCode, fin.reasonPhrase);
     } catch (e, st) {
       onError?.call(e, st);

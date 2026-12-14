@@ -1403,6 +1403,87 @@ void main() {
       );
     });
 
+    for (final answers in [false, true]) {
+      test('relays and reports an INFO (DTMF)'
+          '${answers ? ', answering it itself' : ''}', () async {
+        b2bua = B2bua(
+          aTransport: aT,
+          bTransport: bT,
+          aLocalContact: _aContact,
+          bLocalContact: _bContact,
+          answersInfo:
+              answers
+                  ? (ct) => ct?.startsWith('application/dtmf') ?? false
+                  : null,
+          routeInvite:
+              (_) async => B2buaRoute(
+                destination: _bPeerEp,
+                requestUri: SipUri.parse('sip:bob@192.0.2.20:5060'),
+                to: NameAddr.parse('<sip:bob@192.0.2.20:5060>'),
+              ),
+        );
+        final events = <B2buaCallEvent>[];
+        b2bua.callEvents.listen(events.add);
+        await b2bua.start();
+
+        aT.receive(_aLegInvite());
+        await _pump();
+        final bInvite = _parser.parse(bT.sent.single.bytes) as SipRequest;
+        bT.receive(_build200ForBLegInvite(bInvite, toTag: 'bob-tag'));
+        await _pump();
+        final aSentBefore = aT.sent.length;
+        final bSentBefore = bT.sent.length;
+
+        const dtmf = 'Signal=5\r\nDuration=160\r\n';
+        bT.receive(
+          _bLegInDialogFromCallee(
+            'INFO',
+            bInvite,
+            calleeTag: 'bob-tag',
+            branch: 'z9hG4bK-b-info-1',
+            cseq: 2,
+            body: dtmf,
+            contentType: 'application/dtmf-relay',
+          ),
+        );
+        await _pump();
+
+        final info = events.whereType<B2buaCallInfo>().single;
+        expect(info.aCallId, 'a-call-1');
+        expect(info.fromCaller, isFalse);
+        expect(info.contentType, 'application/dtmf-relay');
+        expect(utf8.decode(info.body), dtmf);
+
+        final aInfo = aT.sent
+            .skip(aSentBefore)
+            .map((m) => _parser.parse(m.bytes))
+            .whereType<SipRequest>()
+            .firstWhere((r) => r.method == 'INFO');
+        expect(aInfo.callId, 'a-call-1');
+        expect(utf8.decode(aInfo.bodyBytes()), dtmf);
+        expect(
+          aInfo.firstHeader('content-type')?.value(),
+          'application/dtmf-relay',
+        );
+
+        // The caller doesn't take INFO.
+        aT.receive(
+          _build200ForBLegRequest(
+            aInfo,
+            status: 415,
+            reason: 'Unsupported Media Type',
+          ),
+        );
+        await _pump();
+        final answer = bT.sent
+            .skip(bSentBefore)
+            .map((m) => _parser.parse(m.bytes))
+            .whereType<SipResponse>()
+            .firstWhere((r) => r.parseCSeq().method == 'INFO');
+        expect(answer.statusCode, answers ? 200 : 415);
+      });
+    }
+
     test('rejects B-leg NOTIFY without Event header with 400', () async {
       b2bua = B2bua(
         aTransport: aT,
