@@ -73,6 +73,11 @@ typedef RegistrationPolicy =
 /// (RFC 3261 §10.3 step 5): by default it has to equal the `To` URI's
 /// user part, otherwise the REGISTER gets 403. Pass [authorizeAor] to
 /// map usernames to AORs differently.
+///
+/// One registrar can serve several domains, each its own digest realm:
+/// [serves] adds domains decided at run time to [servedDomains], and
+/// [authenticatorFor] picks the challenger for the `To` URI's domain
+/// (instead of [authenticator]).
 final class Registrar {
   Registrar({
     required this.locationService,
@@ -85,7 +90,11 @@ final class Registrar {
     String Function()? toTagGenerator,
     bool Function(String username, SipUri toUri)? authorizeAor,
     this.policy,
+    bool Function(String domain)? serves,
+    DigestChallenger? Function(String domain)? authenticatorFor,
   }) : _servedDomains = {for (final d in servedDomains) d.toLowerCase()},
+       _serves = serves,
+       _authFor = authenticatorFor,
        _auth = authenticator,
        _clock = clock ?? DateTime.now,
        _toTag = toTagGenerator ?? _defaultToTagGenerator,
@@ -93,6 +102,8 @@ final class Registrar {
 
   final LocationService locationService;
   final Set<String> _servedDomains;
+  final bool Function(String domain)? _serves;
+  final DigestChallenger? Function(String domain)? _authFor;
   final int defaultExpires;
   final int minExpires;
   final int maxExpires;
@@ -103,6 +114,9 @@ final class Registrar {
 
   /// Optional admission hook; see [RegistrationPolicy].
   final RegistrationPolicy? policy;
+
+  bool _isServed(String domain) =>
+      _servedDomains.contains(domain) || (_serves?.call(domain) ?? false);
 
   static bool _usernameMatchesAorUser(String username, SipUri toUri) =>
       toUri.user == username;
@@ -121,12 +135,25 @@ final class Registrar {
       );
     }
 
+    // With a challenger per domain, the domain comes first.
+    DigestChallenger? auth = _auth;
+    if (_authFor case final authFor?) {
+      final String domain;
+      try {
+        domain = req.parseTo().uri.host.toLowerCase();
+      } on SipParseError {
+        return _buildResponse(req, 400, 'Bad Request');
+      }
+      if (!_isServed(domain)) return _buildResponse(req, 404, 'Not Found');
+      auth = authFor(domain);
+    }
+
     // Authentication (RFC 3261 §10.3 step 4, optional).
     String? authenticatedUser;
-    if (_auth != null) {
-      final v = await _auth.verifyRequest(req);
+    if (auth != null) {
+      final v = await auth.verifyRequest(req);
       if (v.result != AuthResult.ok) {
-        final challenge = _auth.buildChallenge(
+        final challenge = auth.buildChallenge(
           stale: v.result == AuthResult.stale,
         );
         return _buildResponse(
@@ -148,7 +175,7 @@ final class Registrar {
     }
     final aor = canonicalAor(toAddr.uri);
     final domain = toAddr.uri.host.toLowerCase();
-    if (!_servedDomains.contains(domain)) {
+    if (!_isServed(domain)) {
       return _buildResponse(req, 404, 'Not Found');
     }
 

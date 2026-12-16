@@ -94,6 +94,65 @@ class _FakeTransport implements SipTransport {
 
 void main() {
   group('Registrar — Digest auth', () {
+    test('several domains, each its own realm and users', () async {
+      final loc = InMemoryLocationService();
+      const passwords = {'a.example.com': 'pw-a', 'b.example.com': 'pw-b'};
+      final challengers = {
+        for (final d in passwords.keys)
+          d: DigestChallenger(
+            realm: d,
+            passwordLookup: (u, r) async => u == 'alice' && r == d
+                ? Credentials.password(passwords[d]!)
+                : null,
+          ),
+      };
+      final registrar = Registrar(
+        locationService: loc,
+        servedDomains: const {},
+        serves: passwords.containsKey,
+        authenticatorFor: (d) => challengers[d],
+      );
+      SipRequest register(String domain, {String? auth, int cseq = 1}) =>
+          _parser.parse(Uint8List.fromList(utf8.encode(
+            'REGISTER sip:$domain SIP/2.0\r\n'
+            'Via: SIP/2.0/UDP 127.0.0.1:6001;branch=z9hG4bK-$domain-$cseq\r\n'
+            'Max-Forwards: 70\r\n'
+            'To: <sip:alice@$domain>\r\n'
+            'From: <sip:alice@$domain>;tag=a\r\n'
+            'Call-ID: multi-$domain\r\n'
+            'CSeq: $cseq REGISTER\r\n'
+            'Contact: <sip:alice@10.0.0.1:5060>\r\n'
+            'Expires: 600\r\n'
+            '${auth == null ? '' : 'Authorization: $auth\r\n'}'
+            'Content-Length: 0\r\n\r\n',
+          ))) as SipRequest;
+      Future<SipResponse> handle(SipRequest r) async =>
+          _parser.parse(await registrar.handle(r)) as SipResponse;
+
+      expect((await handle(register('c.example.com'))).statusCode, 404);
+      for (final (domain, password, status) in [
+        ('a.example.com', 'pw-a', 200),
+        ('b.example.com', 'pw-a', 401), // a's password is not b's
+        ('b.example.com', 'pw-b', 200),
+      ]) {
+        final challenge = await handle(register(domain));
+        expect(challenge.statusCode, 401);
+        final header =
+            AuthHeader.parse(challenge.firstHeader('www-authenticate')!.value());
+        expect(header.params['realm'], domain);
+        final auth = DigestResponder().answer(
+          challenge: header,
+          method: 'REGISTER',
+          digestUri: 'sip:$domain',
+          username: 'alice',
+          password: password,
+        );
+        expect((await handle(register(domain, auth: '$auth', cseq: 2)))
+            .statusCode, status, reason: '$domain with $password');
+      }
+      expect(loc.totalBindings, 2, reason: 'alice@a and alice@b');
+    });
+
     const realm = 'sip.example.com';
     const username = 'alice';
     const password = 's3cret';
