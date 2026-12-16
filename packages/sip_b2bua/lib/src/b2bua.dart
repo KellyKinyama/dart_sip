@@ -34,7 +34,13 @@ final class B2buaRoute extends B2buaRouteResult {
     this.from,
     this.ringTimeout,
     this.headers = const <MapEntry<String, String>>[],
+    this.contact,
   });
+
+  /// The B2BUA's Contact on this B leg (its INVITE and dialog), instead
+  /// of [B2bua.contactFor]'s: e.g. a host name that tells the callee
+  /// which of several customers the call is for.
+  final NameAddr? contact;
 
   /// Network endpoint the B-leg INVITE should be sent to.
   final Endpoint destination;
@@ -521,6 +527,7 @@ final class B2bua {
     this.onRefer,
     this.onJoin,
     this.contactFor,
+    this.contactForRequest,
     this.allowFor,
     this.answersInfo,
     String Function()? branchFactory,
@@ -571,6 +578,7 @@ final class B2bua {
     aUas = TransactionalUasRunner(
       transport: aIngress,
       contactFor: contactFor,
+      contactForRequest: contactForRequest,
       dialogStore: _aDialogStore,
       localContact: aLocalContact,
       scheduler: _scheduler,
@@ -583,6 +591,7 @@ final class B2bua {
     bUas = TransactionalUasRunner(
       transport: bIngress,
       contactFor: contactFor,
+      contactForRequest: contactForRequest,
       dialogStore: _bDialogStore,
       localContact: bLocalContact,
       scheduler: _scheduler,
@@ -608,6 +617,13 @@ final class B2bua {
   /// TLS peers that check it. [aLocalContact] / [bLocalContact] when
   /// `null`.
   final NameAddr Function(Endpoint peer)? contactFor;
+
+  /// The Contact toward the sender of [request] (answers to it, and the
+  /// A-leg dialog an INVITE makes), before [contactFor]: e.g. the host
+  /// name the request was addressed to. `null` falls back to
+  /// [contactFor].
+  final NameAddr? Function(SipRequest request, Endpoint peer)?
+  contactForRequest;
 
   /// The `Allow` header value for `peer`: sent in B-leg INVITEs, A-leg
   /// 2xx answers and OPTIONS replies. Defaults to every method the
@@ -850,22 +866,27 @@ final class B2bua {
     _bridges.remove(bridge.y.dialog.id);
   }
 
-  _End _aEnd(Dialog dialog, Endpoint destination) => _End(
+  _End _aEnd(Dialog dialog, Endpoint destination, {NameAddr? contact}) => _End(
     dialog: dialog,
     transport: aTransport,
     manager: aUas.manager,
-    localContact: _contactTo(destination, aLocalContact),
+    localContact: contact ?? _contactTo(destination, aLocalContact),
     destination: destination,
     store: _aDialogStore,
     side: _Side.a,
   );
 
-  _End _bEnd(Dialog dialog, Endpoint destination, {_Side side = _Side.b}) =>
+  _End _bEnd(
+    Dialog dialog,
+    Endpoint destination, {
+    _Side side = _Side.b,
+    NameAddr? contact,
+  }) =>
       _End(
         dialog: dialog,
         transport: bTransport,
         manager: bUac.manager,
-        localContact: _contactTo(destination, bLocalContact),
+        localContact: contact ?? _contactTo(destination, bLocalContact),
         destination: destination,
         store: _bDialogStore,
         side: side,
@@ -1002,6 +1023,10 @@ final class B2bua {
           fin,
           ctx: ctx,
           aDestination: inbound.source,
+          aContact: contactForRequest?.call(
+            inbound.message as SipRequest,
+            inbound.source,
+          ),
           aBody: rawBody,
           aContentType: contentType,
         ),
@@ -1069,6 +1094,7 @@ final class B2bua {
       from: target.from ?? b2buaFrom ?? _defaultFrom,
       to: target.to,
       callId: job.legCallId,
+      contact: target.contact,
       body: job.body,
       contentType: job.contentType,
       extraHeaders: [
@@ -1279,6 +1305,7 @@ final class B2bua {
     SipResponse fin, {
     required UasInviteContext ctx,
     required Endpoint aDestination,
+    required NameAddr? aContact,
     required Uint8List aBody,
     required String? aContentType,
   }) async {
@@ -1307,8 +1334,13 @@ final class B2bua {
       _bridge(
         _BridgedCall(
           job.aCallId,
-          _aEnd(ctx.dialog, aDestination)..remember(aBody, aContentType),
-          _bEnd(bDialog, handle.ctx.destination)..remember(bBody, ct),
+          _aEnd(ctx.dialog, aDestination, contact: aContact)
+            ..remember(aBody, aContentType),
+          _bEnd(
+            bDialog,
+            handle.ctx.destination,
+            contact: job.targetOf[handle]?.contact,
+          )..remember(bBody, ct),
         ),
       );
     }

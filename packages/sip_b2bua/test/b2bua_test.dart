@@ -1403,6 +1403,41 @@ void main() {
       );
     });
 
+    test('a route and a request can choose the Contact for a call', () async {
+      b2bua = B2bua(
+        aTransport: aT,
+        bTransport: bT,
+        aLocalContact: _aContact,
+        bLocalContact: _bContact,
+        contactForRequest: (req, _) =>
+            SipUri.parse(req.requestUri).host == 'b2bua.test'
+                ? NameAddr.parse('<sip:pbx@customer1.example.com>')
+                : null,
+        routeInvite: (_) async => B2buaRoute(
+          destination: _bPeerEp,
+          requestUri: SipUri.parse('sip:bob@192.0.2.20:5060'),
+          to: NameAddr.parse('<sip:bob@192.0.2.20:5060>'),
+          contact: NameAddr.parse('<sip:pbx@customer2.example.com>'),
+        ),
+      );
+      await b2bua.start();
+
+      aT.receive(_aLegInvite());
+      await _pump();
+      final bInvite = _parser.parse(bT.sent.single.bytes) as SipRequest;
+      expect(bInvite.firstHeader('contact')?.value(),
+          '<sip:pbx@customer2.example.com>');
+      bT.receive(_build200ForBLegInvite(bInvite, toTag: 'bob-tag'));
+      await _pump();
+
+      final aOk = aT.sent
+          .map((m) => _parser.parse(m.bytes))
+          .whereType<SipResponse>()
+          .firstWhere((r) => r.statusCode == 200);
+      expect(aOk.firstHeader('contact')?.value(),
+          '<sip:pbx@customer1.example.com>');
+    });
+
     for (final answers in [false, true]) {
       test('relays and reports an INFO (DTMF)'
           '${answers ? ', answering it itself' : ''}', () async {

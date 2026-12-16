@@ -35,6 +35,7 @@ final class TransactionalUasRunner {
     required this.dialogStore,
     required this.localContact,
     this.contactFor,
+    this.contactForRequest,
     Scheduler scheduler = const SystemScheduler(),
     SipTimers timers = const SipTimers(),
     TransactionManager? transactionManager,
@@ -75,6 +76,17 @@ final class TransactionalUasRunner {
   /// Contact for responses to a request from `peer`, e.g. a host name
   /// and `transport=tls` toward TLS peers; [localContact] when `null`.
   final NameAddr Function(Endpoint peer)? contactFor;
+
+  /// The Contact for responses to [request] from [peer], before
+  /// [contactFor]: e.g. the host name the request was addressed to, for
+  /// a server known by several names. `null` falls back to [contactFor].
+  final NameAddr? Function(SipRequest request, Endpoint peer)?
+      contactForRequest;
+
+  NameAddr _contactFor(SipRequest request, Endpoint peer) =>
+      contactForRequest?.call(request, peer) ??
+      contactFor?.call(peer) ??
+      localContact;
   final TransactionManager manager;
 
   final UasInviteHandler? onInvite;
@@ -352,7 +364,7 @@ final class TransactionalUasRunner {
       request: req,
       reply: reply,
       localTag: _tagFor(reply, dialog),
-      defaultContact: contactFor?.call(inbound.source) ?? localContact,
+      defaultContact: _contactFor(req, inbound.source),
     );
     final tx = _ensureServerTx(inbound, req);
     if (tx == null) {
@@ -460,7 +472,7 @@ final class TransactionalUasRunner {
       request: invite,
       reply: stamped,
       localTag: dialog.localTag,
-      defaultContact: contactFor?.call(inbound.source) ?? localContact,
+      defaultContact: _contactFor(invite, inbound.source),
     );
 
     // Drive the INVITE server FSM with the initial provisional so
